@@ -1,15 +1,17 @@
 @Name: Circle
 @Version: 1.0
-@Description: Star orbital timelapse trail with smooth, soft-falling radial spherical blur.
+@Description: Star orbital timelapse trail with solid core rim and physically accurate exponential CDF light attenuation.
 @Tags: shape
 
 @Radius: 1.0
 @RimWidth: 1.0
 @BlurWidth: 1.0 
+@BlurDensity: 0.4
 @StartAngle: 0.0
 @OrbitCount: 1.0
 @Rotate: 0 0 0
 @Translate: 0 0 0
+@BirthState: 1
 
 // Define PI constant
 #ifndef PI
@@ -25,28 +27,55 @@ if (@RimWidth < 1.0 && random(next) > @RimWidth) {
     return discarded_point;
 }
 
-// 2. Sample trail progress and continuous fade along the arc
+// 2. Sample trail progress along the arc
 float trailProgress = random(next);
 float fadeFactor = 1.0 - trailProgress;
 if (random(next) > fadeFactor) {
     return discarded_point;
 }
 
+// float birth_state = @BirthState;
+float birth_state = max(0.0001, @BirthState);
+
+// Keep point density (intensity) constant as the trail length changes
+if (random(next) > birth_state) {
+    return discarded_point;
+}
+
 // 3. Map start angle and orbit count to angular position
 float startRad = @StartAngle * (PI / 180.0);
-float trailRad = @OrbitCount * 2.0 * PI;
+float trailRad = birth_state * @OrbitCount * 2.0 * PI;
 float orbital_theta = startRad - trailProgress * trailRad;
 
 vec3 orbit_center = vec3(@Radius * cos(orbital_theta), @Radius * sin(orbital_theta), 0.0);
 
-// 4. Pure radial spherical blur with a soft, smooth-falling edge distribution
-float blurScale = maxBlur * (1.0 - trailProgress);
-float totalRadius = starRadius + blurScale;
-
-// Using a squared/higher power distribution tapers the density smoothly toward the outer edge 
-// instead of hitting a hard geometric wall.
+// 4. Solid core rim + physically accurate exponential CDF blur tail
 float u_vol = random(next);
-float r_local = totalRadius * pow(u_vol, 2.0); 
+float r_local;
+
+if (maxBlur > 0.00001) {
+    // Split sample space: (1 - @BlurDensity) fills the solid rim core, @BlurDensity forms the physical scatter tail
+    float core_fraction = 1 - @BlurDensity; 
+    
+    if (u_vol < core_fraction) {
+        // Solid core rim distribution (sqrt ensures uniform density across the cross-section)
+        float sub_u = u_vol / core_fraction;
+        r_local = starRadius * sqrt(sub_u);
+    } else {
+        // Normalized uniform sample for the tail [0, 1]
+        float sub_u = (u_vol - core_fraction) / (1.0 - core_fraction);
+        float blurSpan = maxBlur * (1.0 - trailProgress);
+        
+        // Truncated exponential decay CDF inversion: x = -ln(1 - u * (1 - e^(-lambda*L))) / lambda
+        float lambda = 4.0 / max(0.0001, blurSpan);
+        float tail_offset = -log(max(0.0001, 1.0 - sub_u * (1.0 - exp(-lambda * blurSpan)))) / lambda;
+        
+        r_local = starRadius + tail_offset;
+    }
+} else {
+    // Pure rim mode when blur is zero
+    r_local = starRadius * sqrt(u_vol);
+}
 
 float phi = random(next) * 2.0 * PI;
 float cosTheta = 2.0 * random(next) - 1.0;
@@ -55,10 +84,13 @@ float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
 vec3 radial_offset = r_local * vec3(sinTheta * cos(phi), sinTheta * sin(phi), cosTheta);
 
 // 5. Apply 3D rotation matrix from @Rotate parameter
-vec3 rad = @Rotate * (PI / 180.0);
-float cx_rot = cos(rad.x), sx_rot = sin(rad.x);
-float cy_rot = cos(rad.y), sy_rot = sin(rad.y);
-float cz_rot = cos(rad.z), sz_rot = sin(rad.z);
+float radX = @Rotate.x * (PI / 180.0);
+float radY = @Rotate.y * (PI / 180.0);
+float radZ = @Rotate.z * (PI / 180.0);
+
+float cx_rot = cos(radX), sx_rot = sin(radX);
+float cy_rot = cos(radY), sy_rot = sin(radY);
+float cz_rot = cos(radZ), sz_rot = sin(radZ);
 
 mat3 rotX = mat3(
     1.0,    0.0,    0.0,
@@ -80,5 +112,5 @@ mat3 rotZ = mat3(
 
 mat3 rot = rotZ * rotY * rotX;
 
-// Final composition: Translate orbit position and add soft radial spherical blur
+// Final composition: Translate orbit position and CDF-derived blurred offset
 return @Translate + (rot * (orbit_center + radial_offset));

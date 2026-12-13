@@ -1,0 +1,348 @@
+@Name: Random Circles
+@Version: 1.0
+@Description: Multiple randomized orbital star trails with smooth radial blur distributed within a sphere.
+@Tags: shape
+
+@Time: 0.0
+@Scale: 1.0
+@CreationFadeUp: 0.1
+@BirthJitter: 0.0
+@TotalNumber: 10
+@Spread: 1.0
+@EllipseFactor: 0.0
+@MinRadius: 0.5
+@MaxRadius: 2.0
+@MinPathWidth: 0.1
+@MaxPathWidth: 1.0
+@MinRotate: 0 0 0
+@MaxRotate: 0 0 0
+@BlurWidth: 1.0 
+@BlurDensity: 0.4
+@BlurStrength: 1.0
+@StartAngle: 0.0
+@OrbitCount: 1.0
+@Rotate: 0 0 0
+@Translate: 0 0 0
+@ColourDivisions: 10
+@ColourRange: 0.5
+@ColourDivisionIndex: 0
+@RadiusStep1: 0.1
+@RadiusStep2: 0.2
+@RadiusStep3: 0.3
+@RadiusStep4: 0.4
+@RadiusStep5: 0.5
+@RadiusStep6: 0.6
+@RadiusStep7: 0.7
+@RadiusStep8: 0.8
+@RadiusStep9: 0.9
+
+#ifndef MAXINSTANCES
+#define MAXINSTANCES 10000
+#endif
+
+#ifndef PI
+#define PI 3.14159265359
+#endif
+
+bool is_visible = true;
+
+
+// --------------------------------------
+// -- Reduce density with MAXINSTANCES --
+// --------------------------------------
+
+if ((@TotalNumber / MAXINSTANCES) < random(next))
+{
+    is_visible = false;
+}
+
+// --------------------------------------
+// --  Create randomized instance vars --
+// --------------------------------------
+
+// 1. Calculate the subset range of items belonging exclusively to this ColourDivisionIndex
+float items_per_division = float(@TotalNumber) / float(int(@ColourDivisions) + 1);
+
+int min_n = int(floor(float(@ColourDivisionIndex - 1) * items_per_division)) + 1;
+int max_n = int(floor(float(@ColourDivisionIndex) * items_per_division));
+
+// Clamp to ensure bounds are safe
+min_n = clamp(min_n, 1, int(@TotalNumber));
+max_n = clamp(max_n, min_n, int(@TotalNumber));
+
+int range_size = (max_n - min_n);
+
+// 2. Pick a random local step index strictly within this clone's slice (0 to range_size)
+int local_idx = int(floor(random(next) * float(range_size)));
+
+// Keep global int_n if needed for other logic, but base spawn_time on the local progress
+int int_n = min_n + local_idx;
+
+// -------------------------------------------------------------------------
+// RANDOMIZED ROTATION SPEED
+// -------------------------------------------------------------------------
+
+float random_rotation_speed = fract(sin(float(int_n) * 237.141) * 43758.5453123);
+
+// -------------------------------------------------------------------------
+// RANDOMIZED PER-DIVISION SPAWN TIME
+// -------------------------------------------------------------------------
+// 1. Start with an even base progression [0, 1] for this clone's slice
+float base_progress = float(local_idx + 1) / float(range_size + 1);
+
+// 2. Generate a unique pseudo-random offset using ColourDivisionIndex and int_n
+// (fract helps keep it bounded between 0 and 1)
+float division_seed = float(@ColourDivisionIndex) * 12.9898 + float(int_n) * 78.233;
+// float jitter = fract(sin(division_seed) * 43758.5453) - 0.5; // Range: [-0.5, 0.5]
+float jitter = fract(sin(division_seed) * 43758.5453); // Range: [0, 1]
+
+// 3. Blend the jitter into the progress while keeping it strictly clamped within [0, 1]
+// The jitter scale determines how scrambled/randomized the spawn timing is relative to their index order
+float jitter_strength = @BirthJitter; // Adjust between 0.0 (fully ordered) and 1.0 (fully scattered)
+float randomized_progress = clamp(base_progress + jitter * jitter_strength, 0.0, 1.0);
+
+float spawn_time = randomized_progress;
+
+// Calculate how long this specific instance has been alive relative to the global @Time proxy
+float instance_age = @Time - spawn_time;
+
+if (@Time == 0) instance_age = 0;
+
+// If @Time hasn't reached this instance's spawn time yet, don't render it
+if (instance_age <= 0.0) {
+    is_visible = false;
+}
+
+if ((@CreationFadeUp != 0.0) && (instance_age < @CreationFadeUp)) {
+    float t = instance_age / @CreationFadeUp;
+    
+    // Map t to your exact exponential progression:
+    // t = 0.1 -> 1e-6, t = 0.7 -> 1.0
+    float log_val = 10.0 * t - 7.0;
+    float creationfadeup_progress = pow(10.0, log_val);
+    
+    // Clamp so it stays safely bounded up to 1.0
+    creationfadeup_progress = clamp(creationfadeup_progress, 0.0, 1.0);
+
+    if (random(next) > creationfadeup_progress) {
+        is_visible = false;
+    }
+}
+
+// birth_state depends on current rate of rotation as birth_state = 1 when star has moved 360 degrees * @OrbitCount 
+
+float degrees_per_unit_time = @StartAngle * random_rotation_speed / @Time;
+float degrees_moved = degrees_per_unit_time * instance_age;
+float birth_state = min(1.0, degrees_moved / (360 * @OrbitCount));
+
+// -------------------------------------------------------------------------
+
+// -------------------------------------------------------------------------
+// COMPUTE RANDOM POSITIONS
+// -------------------------------------------------------------------------
+
+// 2. Use int_n to compute deterministic spherical coordinates for the circle's center
+float random_position_u1 = fract(sin(float(int_n) * 12.9898) * 43758.5453123);
+float random_position_u2 = fract(sin(float(int_n) * 78.233) * 43758.5453123);
+float random_position_u3 = fract(sin(float(int_n) * 141.592) * 43758.5453123);
+float random_position_phi = random_position_u1 * 6.28318530718;          // Azimuth angle [0, 2*PI]
+float random_position_cosTheta = 2.0 * random_position_u2 - 1.0;         // Polar spread
+
+// Remove statistical aggregation around poles
+if (abs(random_position_cosTheta) == 1.0) return discarded_point;
+
+float random_position_sinTheta = sqrt(max(0.0, 1.0 - random_position_cosTheta * random_position_cosTheta));
+float random_position_r_sphere = @Spread * pow(random_position_u3, 1.0 / 3.0);  // Uniform volumetric radius scaling bounded by @Spread
+
+/*
+// Ensure points don't collapse into a tight singularity at the absolute center,
+// using a safe absolute minimum floor instead of scaling linearly with a huge @Spread.
+float min_safe_radius = 0.01; 
+if (random_position_r_sphere < min_safe_radius) {
+    is_visible = false;
+//    float random_position_re_roll = random(next);
+//    random_position_r_sphere = min_safe_radius + random_position_re_roll * (max(min_safe_radius, @Spread) - min_safe_radius);
+}
+*/
+
+float cx = random_position_r_sphere * random_position_sinTheta * cos(random_position_phi);
+float cy = random_position_r_sphere * random_position_sinTheta * sin(random_position_phi);
+float cz = random_position_r_sphere * random_position_cosTheta;
+
+// 1. Base pseudo-random value (high frequency / white noise)
+float seed_size = float(int_n) * 39.727;
+float size_rand = fract(sin(seed_size) * 43758.5453123);
+
+
+// Use @RadiusSteps to map input radius to output radius - to allow variation in randomness
+float p0  = 0.0;
+float p1  = @RadiusStep1;
+float p2  = @RadiusStep2;
+float p3  = @RadiusStep3;
+float p4  = @RadiusStep4;
+float p5  = @RadiusStep5;
+float p6  = @RadiusStep6;
+float p7  = @RadiusStep7;
+float p8  = @RadiusStep8;
+float p9  = @RadiusStep9;
+float p10 = 1.0;
+
+// Scale input to find which segment it falls into (10 total segments)
+float scaled = size_rand * 10.0;
+int idx = int(floor(scaled));
+float t = fract(scaled); 
+
+// Linearly interpolate (LERP) strictly between the surrounding two points
+float Warped_Radius_Randomized = 0.0;
+if      (idx == 0) Warped_Radius_Randomized = mix(p0,  p1,  t);
+else if (idx == 1) Warped_Radius_Randomized = mix(p1,  p2,  t);
+else if (idx == 2) Warped_Radius_Randomized = mix(p2,  p3,  t);
+else if (idx == 3) Warped_Radius_Randomized = mix(p3,  p4,  t);
+else if (idx == 4) Warped_Radius_Randomized = mix(p4,  p5,  t);
+else if (idx == 5) Warped_Radius_Randomized = mix(p5,  p6,  t);
+else if (idx == 6) Warped_Radius_Randomized = mix(p6,  p7,  t);
+else if (idx == 7) Warped_Radius_Randomized = mix(p7,  p8,  t);
+else if (idx == 8) Warped_Radius_Randomized = mix(p8,  p9,  t);
+else               Warped_Radius_Randomized = mix(p9,  p10, t);
+
+size_rand = Warped_Radius_Randomized;
+
+// 4. Map the blended factor to your radius bounds
+float Radius_Randomized = @MinRadius + size_rand * (@MaxRadius - @MinRadius);
+
+// Compute independent RimWidth (using a completely different unique multiplier, e.g., 311.219)
+float seed_rim = float(int_n) * 311.219;
+float rim_rand = fract(sin(seed_rim) * 43758.5453123);
+
+// Use int_n with a unique multiplier to compute decorrelated path width (PathWidth)
+float PathWidth_Randomized = @MinPathWidth + size_rand * (@MaxPathWidth - @MinPathWidth) * @Scale;
+
+// 6. Compute decorrelated random rotation angles (0 to 360 degrees) per int_n instance
+float seed_rx = float(int_n) * 53.315;
+float seed_ry = float(int_n) * 107.123;
+float seed_rz = float(int_n) * 211.847;
+
+// Generate base random values [0.0, 1.0]
+float r_x = fract(sin(seed_rx) * 43758.5453123);
+float r_y = fract(sin(seed_ry) * 43758.5453123);
+float r_z = fract(sin(seed_rz) * 43758.5453123);
+
+// Map them to your custom range [@MinRotate, @MaxRotate]
+float rand_rx = (1.0 - r_x) * @MinRotate.x + r_x * @MaxRotate.x;
+float rand_ry = (1.0 - r_y) * @MinRotate.y + r_y * @MaxRotate.y;
+float rand_rz = (1.0 - r_z) * @MinRotate.z + r_z * @MaxRotate.z;
+
+// Combine global uniform rotation (@Rotate) with instance-specific random rotation
+vec3 combinedRot = @Rotate + vec3(rand_rx, rand_ry, rand_rz);
+
+vec3 rad = combinedRot * (PI / 180.0);
+float cx_rot = cos(rad.x), sx_rot = sin(rad.x);
+float cy_rot = cos(rad.y), sy_rot = sin(rad.y);
+float cz_rot = cos(rad.z), sz_rot = sin(rad.z);
+
+mat3 rotX = mat3(
+    1.0,    0.0,    0.0,
+    0.0, cx_rot, sx_rot,
+    0.0,-sx_rot, cx_rot
+);
+
+mat3 rotY = mat3(
+    cy_rot, 0.0,-sy_rot,
+       0.0, 1.0,    0.0,
+    sy_rot, 0.0, cy_rot
+);
+
+mat3 rotZ = mat3(
+    cz_rot, sz_rot, 0.0,
+   -sz_rot, cz_rot, 0.0,
+       0.0,    0.0, 1.0
+);
+
+mat3 rot = rotZ * rotY * rotX;
+
+float seed_startAngle = float(int_n) * 83.123;
+float rand_startAngle = fract(sin(seed_startAngle) * 43758.5453123) * 360.0;
+float StartAngle_Randomized = (@StartAngle * random_rotation_speed) + rand_startAngle;
+
+
+// --------------------------------------
+// ----  Create star with faded tail ----
+// --------------------------------------
+
+// 1. Base scale setup
+float pixelScale = 0.002; 
+float starRadius = PathWidth_Randomized * pixelScale;
+float maxBlur = @BlurWidth * pixelScale;
+
+if (PathWidth_Randomized < 1.0 && random(next) > PathWidth_Randomized) {
+    is_visible = false;
+}
+
+// 2. Sample trail progress along the arc
+float trailProgress = random(next);
+float fadeFactor = 1.0 - trailProgress;
+if (random(next) > fadeFactor) {
+    is_visible = false;
+}
+
+// Keep point density (intensity) constant as the trail length changes
+if (random(next) > birth_state) {
+    is_visible = false;
+}
+
+// 3. Map start angle and orbit count to angular position
+float startRad = StartAngle_Randomized * (PI / 180.0);
+float trailRad = birth_state * @OrbitCount * 2.0 * PI;
+float orbital_theta = startRad - trailProgress * trailRad;
+
+vec3 orbit_center = vec3(Radius_Randomized * cos(orbital_theta), Radius_Randomized * sin(orbital_theta), 0.0);
+
+// 4. Solid core rim + physically accurate exponential CDF blur tail
+float u_vol = random(next);
+float r_local;
+
+if (maxBlur > 0.00001) {
+    // Split sample space: (1 - @BlurDensity) fills the solid rim core, @BlurDensity forms the physical scatter tail
+    float core_fraction = 1 - @BlurDensity; 
+    
+    if (u_vol < core_fraction) {
+        // Solid core rim distribution (sqrt ensures uniform density across the cross-section)
+        float sub_u = u_vol / core_fraction;
+        r_local = starRadius * sqrt(sub_u);
+    } else {
+
+        if (random(next) > @BlurStrength) 
+        {
+            is_visible = false;
+        }
+
+        // Normalized uniform sample for the tail [0, 1]
+        float sub_u = (u_vol - core_fraction) / (1.0 - core_fraction);
+        float blurSpan = maxBlur * (1.0 - trailProgress);
+        
+        // Truncated exponential decay CDF inversion: x = -ln(1 - u * (1 - e^(-lambda*L))) / lambda
+        float lambda = 4.0 / max(0.0001, blurSpan);
+        float tail_offset = -log(max(0.0001, 1.0 - sub_u * (1.0 - exp(-lambda * blurSpan)))) / lambda;
+        
+        r_local = starRadius + tail_offset;
+    }
+} else {
+    // Pure rim mode when blur is zero
+    r_local = starRadius * sqrt(u_vol);
+}
+
+float phi = random(next) * 2.0 * PI;
+float cosTheta = 2.0 * random(next) - 1.0;
+float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+vec3 radial_offset = r_local * vec3(sinTheta * cos(phi), sinTheta * sin(phi), cosTheta);
+
+// Final composition: Translate orbit position and add soft radial spherical blur
+
+vec3 visible_displacement = vec3(0.0, 0.0, 0.0);
+if (!is_visible)
+{
+    visible_displacement = vec3(100000.0, 100000.0, 100000.0);
+}
+
+return @Scale * (@Translate + vec3(cx, cy, cz) + (rot * (orbit_center + radial_offset)) + visible_displacement);
+

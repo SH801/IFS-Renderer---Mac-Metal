@@ -12,9 +12,22 @@
 @Rotate: 0 0 0
 @Translate: 0 0 0
 @Time: 0.0
+@ColourDivisions: 10
+@ColourRange: 0.5
+@ColourDivisionIndex: 0
 
 // 1. Convert random(next) decimal [0, 1) to an integer index int_n where 1 <= int_n <= @TotalNumber
 int int_n = int(floor(random(next) * @TotalNumber)) + 1;
+
+// 2. Determine which clone instance (division) owns this specific target index
+// This divides the total number space evenly across your @ColourDivisions
+int target_division = int(floor(float(int_n - 1) * float(@ColourDivisions) / float(@TotalNumber)));
+
+// 3. Only draw/render the primitive if this iterator clone matches the target owner!
+if ((@ColourDivisions != 0) && (@ColourDivisionIndex != target_division))
+{
+    return discarded_point;
+}
 
 // -------------------------------------------------------------------------
 // INDIVIDUAL CUBE FADE-UP MECHANISM

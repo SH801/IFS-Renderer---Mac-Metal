@@ -112,7 +112,7 @@ struct Globals
     uint seed;
     int width;
     int height;
-    int dispatch_cnt;
+    long dispatch_cnt;
     int reset_points_state;
     int invocation_iters;
 };
@@ -259,9 +259,11 @@ float random(thread uint& nextSample, constant Globals& _451, thread uint3& gl_G
 {
     uint _461 = nextSample;
     nextSample = _461 + uint(1);
+    uint lo = uint(_451.dispatch_cnt);
+    uint hi = uint(_451.dispatch_cnt >> 32);
     uint param = _451.seed;
     uint param_1 = gl_GlobalInvocationID.x;
-    uint param_2 = uint(_451.dispatch_cnt);
+    uint param_2 = lo ^ (hi * 0x9e3779b9u);
     uint param_3 = _461;
     return f_hash4(param, param_1, param_2, param_3);
 }

@@ -1,0 +1,9 @@
+@Name: Colourize Passthrough
+@Version: 1.0
+@Description: Preserve geometry but modify colour speed
+@Tags: shape
+
+//'p' is a vec3 input
+vec3 current_pos = p; 
+
+return current_pos; // Coordinates unchanged, color updated

@@ -145,7 +145,7 @@ public partial class Workspace : ObservableObject
         var includeNames = includeFiles.Select(i => Path.GetFileName(i)).ToList();
 
         //load transform plugins
-        Console.WriteLine(TransformsDirectoryPath);
+        // Console.WriteLine($"[Workspace]:{TransformsDirectoryPath}");
         var transformFiles = Directory.Exists(TransformsDirectoryPath) 
             ? Directory.GetFiles(TransformsDirectoryPath, "*.ifstf", SearchOption.AllDirectories) 
             : [];
@@ -356,7 +356,7 @@ public partial class Workspace : ObservableObject
                     {
                         // Copy the default config directly to the user config path
                         File.Copy(appConfigPath, config.FilePath, true);
-                        Console.WriteLine($"[Config] Initialized user config from default template: {config.FilePath}");
+                        Console.WriteLine($"[Workspace] Initialized user config from default template: {config.FilePath}");
                     }
                     else
                     {
@@ -369,7 +369,7 @@ public partial class Workspace : ObservableObject
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[Config Warning] Could not initialize user settings: {ex.Message}");
+            Console.WriteLine($"[Workspace] Could not initialize user settings: {ex.Message}");
         }
 
         if (Renderer != null)

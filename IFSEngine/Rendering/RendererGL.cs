@@ -2,6 +2,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Globalization;
+using System.Text;
 using System.Linq;
 using System.Numerics;
 using System.Reflection;
@@ -54,7 +56,7 @@ public sealed class RendererGL : IAsyncDisposable
     /// Number of dispatches since accumulation reset.
     /// This is needed for random generation.
     /// </summary>
-    private int _dispatchCnt = 0;
+    private long _dispatchCnt = 0;
 
     public int HistogramWidth { get; private set; } = 1920;
     public int HistogramHeight { get; private set; } = 1080;
@@ -79,7 +81,7 @@ public sealed class RendererGL : IAsyncDisposable
         public int width;
         public int height;
         public int reset_points_state;
-        public int dispatch_cnt;
+        public long dispatch_cnt;
         public int invocation_iters;
         public uint seed;
     }
@@ -131,7 +133,7 @@ public sealed class RendererGL : IAsyncDisposable
     {
         Console.WriteLine($"[RendererGL] RecreatePointsBuffer: InvocationCount={InvocationCount}");
         nuint pointsSize = (nuint)(InvocationCount * Marshal.SizeOf<PointStruct>());
-        _pointsBuffer = _device.NewBuffer(pointsSize, MTLResourceOptions.ResourceStorageModePrivate);
+        _pointsBuffer = _device.NewBuffer(pointsSize, MTLResourceOptions.ResourceStorageModeShared);
     }
 
     private void InitShadersAndPipelines(IEnumerable<TransformPlugin> transforms, IEnumerable<EffectPlugin> postFxs)
@@ -205,6 +207,7 @@ public sealed class RendererGL : IAsyncDisposable
     private readonly List<MTLRenderPipelineState> _postFxPipelineStates = [];
 
     // --- Metal GPU Buffers ---
+    private MTLBuffer _globalsBuffer;
     private MTLBuffer _histogramBuffer;
     private MTLBuffer _settingsBuffer;
     private MTLBuffer _iteratorsBuffer;
@@ -238,6 +241,18 @@ public sealed class RendererGL : IAsyncDisposable
     private readonly TextWriter _originalOut;
     private readonly TimestampConsoleWriter _timestampWriter;
 
+    // Extra fields for rendering point cloud
+    private readonly List<(float x, float y, float z, float colorIndex, float opacity)> _snapshotPoints = new();    
+    private bool _collectingSnapshot = false;
+    private bool _finishedSnapshot = false;
+    // private const long TargetSnapshotCount = 10_000_000_000;
+    private const long TargetSnapshotCount = 300_000_000;
+    private StreamingPlyContext? _snapshotPly;
+    private long _totalSnapshotPointsCollected = 0L;
+    private DateTime _lastSnapshotLogUtc = DateTime.MinValue;
+    public Vector3? BoundingStart { get; set; }
+    public Vector3? BoundingEnd { get; set; }
+
     public RendererGL(object? ctx = null)
     {
         // 1. Save the existing global output stream
@@ -265,7 +280,7 @@ public sealed class RendererGL : IAsyncDisposable
     }
 
     public async Task Initialize(IEnumerable<string> includeSources, IEnumerable<TransformPlugin> transforms, IEnumerable<EffectPlugin> postFxs)
-    {
+    {    
         Console.WriteLine("[RendererGL] Initialize: Start");
         if (IsInitialized)
             throw new InvalidOperationException("Renderer is already initialized.");
@@ -636,7 +651,61 @@ public sealed class RendererGL : IAsyncDisposable
         if (!IsInitialized)
             throw new InvalidOperationException("Renderer is not initialized.");
 
-        var currentIterators = LoadedParams.Iterators.ToList();
+        var initialIterators = LoadedParams.Iterators.ToList();
+
+        // === PREPROCESS: Expand iterators with @ColourDivisions into their clones ===
+        List<Iterator> currentIterators = new();
+        List<Iterator> postprocessIterators = new();
+
+        foreach (var templateIt in initialIterators)
+        {
+            bool hasDivisions = templateIt.RealParams.ContainsKey("ColourDivisions");
+            int colourDivisions = hasDivisions ? (int)templateIt.RealParams["ColourDivisions"] : 0;
+
+
+            // bool isPostProcessNode = false;
+
+            // if (templateIt.RealParams.ContainsKey("PostProcess"))
+            // {
+            //     if ((int)templateIt.RealParams["PostProcess"] == 1) isPostProcessNode = true;
+            // }
+
+            // if (isPostProcessNode)
+            // {
+            //     var normalIt = templateIt;
+            //     postprocessIterators.Add(normalIt);
+            //     continue;
+            // } 
+
+            if (hasDivisions && colourDivisions > 0)
+            {
+                float startColor = (float)templateIt.ColorIndex;
+                float colourRange = templateIt.RealParams.ContainsKey("ColourRange") ? (float)templateIt.RealParams["ColourRange"] : 1.0f;
+
+                // ColourDivisionIndex always starts at 1
+                // So if ColourDivisions = n, ColourDivisionIndex will iterate through 1, 2 ... n, (n + 1) - (n + 1)th includes startColor + colourRange
+
+                for (int ColourDivisionIndex = 1; ColourDivisionIndex <= (colourDivisions + 1); ColourDivisionIndex++)
+                {                    
+                    float splitColorIndex = startColor + ((ColourDivisionIndex - 1) * (colourRange / colourDivisions));
+
+                    var clonedIt = templateIt.Clone(); 
+                    clonedIt.ColorIndex = splitColorIndex; 
+                    clonedIt.RealParams["ColourDivisionIndex"] = ColourDivisionIndex; 
+                    currentIterators.Add(clonedIt);
+                }
+            }
+            else
+            {
+                var normalIt = templateIt;
+                if (normalIt.RealParams.ContainsKey("ColourDivisionIndex"))
+                {
+                    normalIt.RealParams["ColourDivisionIndex"] = 1;
+                }
+                currentIterators.Add(normalIt);
+            }
+        }
+        // =========================================================================
 
         if (!currentIterators.Any())
         {
@@ -648,16 +717,35 @@ public sealed class RendererGL : IAsyncDisposable
 
         var commandBuffer = _commandQueue.CommandBuffer();
 
-        var globalsBuffer = _device.NewBuffer((nuint)Marshal.SizeOf<GlobalsStruct>(), 0);
-        var globalsPtr = (GlobalsStruct*)globalsBuffer.Contents.ToPointer();
-        *globalsPtr = new GlobalsStruct 
+        // var globalsBuffer = _device.NewBuffer((nuint)Marshal.SizeOf<GlobalsStruct>(), 0);
+        // var globalsPtr = (GlobalsStruct*)globalsBuffer.Contents.ToPointer();
+        // *globalsPtr = new GlobalsStruct 
+        // {
+        //     seed = Seed,
+        //     width = HistogramWidth,
+        //     height = HistogramHeight,
+        //     dispatch_cnt = _dispatchCnt,
+        //     reset_points_state = _invalidPointsStateBuffer ? 1 : 0,
+        //     invocation_iters = InvocationIters  
+        // };
+
+        long contentsAddr = (long)_globalsBuffer.Contents;
+        if (contentsAddr == 0)
+        {
+            Console.WriteLine("[RendererGL] contentsAddr == 0");
+            return;
+        }
+
+        var globalsPtr = (GlobalsStruct*)(IntPtr)contentsAddr;
+
+        *globalsPtr = new GlobalsStruct
         {
             seed = Seed,
             width = HistogramWidth,
             height = HistogramHeight,
             dispatch_cnt = _dispatchCnt,
             reset_points_state = _invalidPointsStateBuffer ? 1 : 0,
-            invocation_iters = InvocationIters  
+            invocation_iters = InvocationIters
         };
 
         // 1. Handle Histogram / Resolution Invalidation & Clearing
@@ -681,7 +769,7 @@ public sealed class RendererGL : IAsyncDisposable
             var settings = new SettingsStruct
             {
                 camera_params = LoadedParams.Camera.GetCameraParameters(),
-                itnum = LoadedParams.Iterators.Count,
+                itnum = currentIterators.Count,
                 fog_effect = (float)LoadedParams.FogEffect,
                 palettecnt = LoadedParams.Palette.Colors.Count,
                 entropy = (float)LoadedParams.Entropy,
@@ -729,6 +817,7 @@ public sealed class RendererGL : IAsyncDisposable
             for (int iti = 0; iti < currentIterators.Count; iti++)
             {
                 var it = currentIterators[iti];
+                
                 its.Add(new IteratorStruct
                 {
                     tfId = _registeredTransforms?.IndexOf(it.Transform) ?? 0,
@@ -756,16 +845,48 @@ public sealed class RendererGL : IAsyncDisposable
             double SumWeights = currentIterators.Sum(i => i.BaseWeight);
             var normalizedBaseWeights = currentIterators.ToDictionary(i => i, i => i.BaseWeight / SumWeights);
             var xaosAliasTables = new List<(double u, int k)>();
+            // foreach (var it in currentIterators)
+            // {
+            //     var itWeights = new List<double>(currentIterators.Count);
+            //     foreach (var toIt in currentIterators)
+            //     {
+            //         if (it.WeightTo.TryGetValue(toIt, out var value))
+            //             itWeights.Add(value * normalizedBaseWeights[toIt]);
+            //         else
+            //             itWeights.Add(0);
+            //     }
+            //     double sumw = itWeights.Sum();
+            //     if (sumw > 0)
+            //     {
+            //         itWeights = itWeights.Select(w => w / sumw).ToList();
+            //         xaosAliasTables.AddRange(AliasMethod.GenerateAliasTable(itWeights));
+            //     }
+            //     else
+            //     {
+            //         xaosAliasTables.AddRange(Enumerable.Repeat((-1.0, -1), currentIterators.Count));
+            //     }
+            // }
             foreach (var it in currentIterators)
             {
                 var itWeights = new List<double>(currentIterators.Count);
+                bool itIsPostProcess = it.RealParams.TryGetValue("PostProcess", out var itPp) && (int)itPp == 1;
+
                 foreach (var toIt in currentIterators)
                 {
-                    if (it.WeightTo.TryGetValue(toIt, out var value))
+                    bool toItIsPostProcess = toIt.RealParams.TryGetValue("PostProcess", out var toItPp) && (int)toItPp == 1;
+
+                    if (!itIsPostProcess &&
+                        !toItIsPostProcess &&
+                        it.WeightTo.TryGetValue(toIt, out var value))
+                    {
                         itWeights.Add(value * normalizedBaseWeights[toIt]);
+                    }
                     else
-                        itWeights.Add(0);
+                    {
+                        itWeights.Add(0.0);
+                    }
                 }
+
                 double sumw = itWeights.Sum();
                 if (sumw > 0)
                 {
@@ -790,7 +911,7 @@ public sealed class RendererGL : IAsyncDisposable
         // 3. Encode and Dispatch Compute Pass
         var computeEncoder = commandBuffer.ComputeCommandEncoder();
         computeEncoder.SetComputePipelineState(_computePipelineState);
-        computeEncoder.SetBuffer(globalsBuffer,             0, 0);
+        computeEncoder.SetBuffer(_globalsBuffer,             0, 0);
         computeEncoder.SetBuffer(_settingsBuffer,           0, 1);
         computeEncoder.SetBuffer(_paletteBuffer,            0, 2);
         computeEncoder.SetBuffer(_iteratorsBuffer,          0, 3);
@@ -819,7 +940,298 @@ public sealed class RendererGL : IAsyncDisposable
         TotalIterations += Convert.ToUInt64(InvocationIters * InvocationCount);
         _dispatchCnt++;
 
+        // return;
+        
+        if (_finishedSnapshot) return;
+
+        if (!_collectingSnapshot)
+        {
+            Console.WriteLine($"**** Starting point cloud creation");
+            _snapshotPly?.Dispose();
+            _snapshotPly = OpenStreamingPly("/Volumes/STANDINGWOMAN-0004/IFS/PointClouds", TargetSnapshotCount);
+            _totalSnapshotPointsCollected = 0L;
+            _lastSnapshotLogUtc = DateTime.MinValue;
+            _collectingSnapshot = true;
+        }
+
+        if (_collectingSnapshot)
+        {
+            long remaining = TargetSnapshotCount - _totalSnapshotPointsCollected;
+            if (remaining > 0)
+            {
+                int batchCap = (int)Math.Min(
+                    Math.Min(InvocationCount, HistogramWidth * HistogramHeight),
+                    remaining
+                );
+
+                DateTime nowUtc = DateTime.UtcNow;
+                if ((nowUtc - _lastSnapshotLogUtc).TotalSeconds >= 10.0)
+                {
+                    Console.WriteLine(
+                        $"[RendererGL] --> Point Cloud Export: Collected {_totalSnapshotPointsCollected:N0} / {TargetSnapshotCount:N0} points ({remaining:N0} remaining)"
+                    );
+                    _lastSnapshotLogUtc = nowUtc;
+                }
+
+                if (_snapshotPly != null)
+                {
+                    int added = CollectPointsFromBufferAndStream(
+                        batchCap,
+                        remaining,
+                        LoadedParams.Warmup,
+                        currentIterators,
+                        _snapshotPly.Writer
+                    );
+                    _totalSnapshotPointsCollected += added;
+                }
+            }
+
+            if (_totalSnapshotPointsCollected >= TargetSnapshotCount)
+            {
+                _finishedSnapshot = true;
+                _collectingSnapshot = false;
+
+                CloseAndFinalizePly(ref _snapshotPly, _totalSnapshotPointsCollected, out string finalPath);
+                Console.WriteLine($"[RendererGL] --> Point Cloud Export FINISHED: Wrote {_totalSnapshotPointsCollected:N0} points to {finalPath}");
+                _totalSnapshotPointsCollected = 0L;
+            }
+        }
+
         // Console.WriteLine("[RendererGL] DispatchCompute: End");
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MetalPointState
+    {
+        public Vector4 pos;
+        public float color_index;
+        public float dummy0;
+        public int iterator_index;
+        public int iteration_depth;
+    }
+
+    private sealed class StreamingPlyContext : IDisposable
+    {
+        public string FilePath { get; }
+        public FileStream Stream { get; }
+        public BinaryWriter Writer { get; }
+        public long VertexCountOffset { get; }
+
+        public StreamingPlyContext(string filePath, FileStream stream, BinaryWriter writer, long vertexCountOffset)
+        {
+            FilePath = filePath;
+            Stream = stream;
+            Writer = writer;
+            VertexCountOffset = vertexCountOffset;
+        }
+
+        public void Dispose()
+        {
+            Writer?.Dispose();
+            Stream?.Dispose();
+        }
+    }
+
+    private const int VertexCountDigits = 20;
+
+    private StreamingPlyContext OpenStreamingPly(string outputDirectory, long targetCount)
+    {
+        Directory.CreateDirectory(outputDirectory);
+
+        string fileName = $"ifs_snapshot_{targetCount}.ply";
+        string fullPath = Path.Combine(outputDirectory, fileName);
+
+        var stream = new FileStream(
+            fullPath,
+            FileMode.Create,
+            FileAccess.ReadWrite,
+            FileShare.Read,
+            bufferSize: 1024 * 1024,
+            useAsync: false);
+
+        // ASCII bytes only so byte offsets match character indices 1:1
+        var writer = new BinaryWriter(stream, Encoding.ASCII, leaveOpen: false);
+
+        writer.Write(Encoding.ASCII.GetBytes("ply\n"));
+        writer.Write(Encoding.ASCII.GetBytes("format binary_little_endian 1.0\n"));
+
+        writer.Write(Encoding.ASCII.GetBytes("element vertex "));
+        long vertexCountOffset = stream.Position;
+        writer.Write(Encoding.ASCII.GetBytes(new string('0', VertexCountDigits)));
+        writer.Write(Encoding.ASCII.GetBytes("\n"));
+
+        writer.Write(Encoding.ASCII.GetBytes("property float x\n"));
+        writer.Write(Encoding.ASCII.GetBytes("property float y\n"));
+        writer.Write(Encoding.ASCII.GetBytes("property float z\n"));
+        writer.Write(Encoding.ASCII.GetBytes("property float color_index\n"));
+        writer.Write(Encoding.ASCII.GetBytes("property float opacity\n"));
+        writer.Write(Encoding.ASCII.GetBytes("end_header\n"));
+        writer.Flush();
+
+        return new StreamingPlyContext(fullPath, stream, writer, vertexCountOffset);
+    }
+
+    private unsafe int CollectPointsFromBufferAndStream(
+        int totalPoints,
+        long maxToAdd,
+        int warmup,
+        IReadOnlyList<Iterator> currentIterators,
+        BinaryWriter writer)
+    {
+        if (_pointsBuffer == null || _pointsBuffer.Contents == 0 ||
+            totalPoints <= 0 || maxToAdd <= 0 ||
+            currentIterators == null || currentIterators.Count == 0 ||
+            writer == null)
+            return 0;
+
+        bool hasBounds = BoundingStart != null && BoundingEnd != null;
+        float minX = 0f, maxX = 0f, minY = 0f, maxY = 0f, minZ = 0f, maxZ = 0f;
+        if (hasBounds)
+        {
+            var start = BoundingStart.Value;
+            var end = BoundingEnd.Value;
+            minX = Math.Min(start.X, end.X);
+            maxX = Math.Max(start.X, end.X);
+            minY = Math.Min(start.Y, end.Y);
+            maxY = Math.Max(start.Y, end.Y);
+            minZ = Math.Min(start.Z, end.Z);
+            maxZ = Math.Max(start.Z, end.Z);
+        }
+
+        var basePtr = (MetalPointState*)new IntPtr(_pointsBuffer.Contents).ToPointer();
+        int added = 0;
+
+        for (int idx = 0; idx < totalPoints && added < maxToAdd; idx++)
+        {
+            var pt = basePtr[idx];
+
+            if (pt.iteration_depth < 0 || pt.iteration_depth < warmup)
+                continue;
+
+            if (!float.IsFinite(pt.pos.X) || !float.IsFinite(pt.pos.Y) || !float.IsFinite(pt.pos.Z) ||
+                !float.IsFinite(pt.color_index))
+                continue;
+
+            if (hasBounds &&
+                (pt.pos.X < minX || pt.pos.X > maxX ||
+                 pt.pos.Y < minY || pt.pos.Y > maxY ||
+                 pt.pos.Z < minZ || pt.pos.Z > maxZ))
+                continue;
+
+            if (pt.iterator_index < 0 || pt.iterator_index >= currentIterators.Count)
+                continue;
+
+            float opacity = (float)currentIterators[pt.iterator_index].Opacity;
+            if (!float.IsFinite(opacity) || opacity <= 0.0f)
+                continue;
+
+            writer.Write(pt.pos.X);
+            writer.Write(pt.pos.Y);
+            writer.Write(pt.pos.Z);
+            writer.Write(pt.color_index);
+            writer.Write(opacity);
+            added++;
+        }
+
+        return added;
+    }
+
+    private void CloseAndFinalizePly(
+        ref StreamingPlyContext? plyContext,
+        long _totalSnapshotPointsCollected,
+        out string finalPath)
+    {
+        if (plyContext == null)
+        {
+            finalPath = string.Empty;
+            return;
+        }
+
+        finalPath = plyContext.FilePath;
+
+        try
+        {
+            plyContext.Writer.Flush();
+
+            if (_totalSnapshotPointsCollected < 0)
+                _totalSnapshotPointsCollected = 0;
+
+            string countStr = _totalSnapshotPointsCollected.ToString($"D{VertexCountDigits}", CultureInfo.InvariantCulture);
+            if (countStr.Length > VertexCountDigits)
+                throw new OverflowException($"Vertex count {_totalSnapshotPointsCollected} exceeds {VertexCountDigits} digits.");
+
+            plyContext.Stream.Seek(plyContext.VertexCountOffset, SeekOrigin.Begin);
+            plyContext.Stream.Write(Encoding.ASCII.GetBytes(countStr), 0, VertexCountDigits);
+            plyContext.Stream.Flush();
+        }
+        finally
+        {
+            plyContext.Dispose();
+            plyContext = null;
+        }
+    }
+
+    private unsafe void ExportSampledPointCloudPly(string filePath, int totalPoints, int maxSamples = 1_000_000)
+    {        
+        if (_pointsBuffer == null)
+        {
+            Console.WriteLine("[ExportSampledPointCloudPly] Aborting as _pointsBuffer == null");
+            return;
+        }
+
+        if (_pointsBuffer.Contents == 0)
+        {
+            Console.WriteLine("[ExportSampledPointCloudPly] Aborting as _pointsBuffer.Contents == 0");
+            return;
+        }
+
+        if (totalPoints <= 0)
+        {
+            Console.WriteLine("[ExportSampledPointCloudPly] Aborting as totalPoints <= 0");
+            return;
+        }
+
+        Console.WriteLine("**** Exporting sampled point cloud ****");
+
+        int stride = Math.Max(1, totalPoints / maxSamples);
+        var sampled = new List<(float x, float y, float z, float colorIndex)>(Math.Min(totalPoints, maxSamples));
+
+        var basePtr = (MetalPointState*)_pointsBuffer.Contents.ToPointer();
+        for (int idx = 0; idx < totalPoints && sampled.Count < maxSamples; idx += stride)
+        {
+            var pt = basePtr[idx];
+            if (pt.iteration_depth < 0)
+                continue;
+
+            if (float.IsNaN(pt.pos.X) || float.IsNaN(pt.pos.Y) || float.IsNaN(pt.pos.Z) ||
+                float.IsInfinity(pt.pos.X) || float.IsInfinity(pt.pos.Y) || float.IsInfinity(pt.pos.Z))
+                continue;
+
+            sampled.Add((pt.pos.X, pt.pos.Y, pt.pos.Z, pt.color_index));
+        }
+
+        using var fs = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
+        using var bw = new BinaryWriter(fs, System.Text.Encoding.ASCII, leaveOpen: false);
+
+        string header =
+            "ply\n" +
+            "format binary_little_endian 1.0\n" +
+            $"element vertex {sampled.Count}\n" +
+            "property float x\n" +
+            "property float y\n" +
+            "property float z\n" +
+            "property float color_index\n" +
+            "end_header\n";
+
+        bw.Write(System.Text.Encoding.ASCII.GetBytes(header));
+
+        foreach (var s in sampled)
+        {
+            bw.Write(s.x);
+            bw.Write(s.y);
+            bw.Write(s.z);
+            bw.Write(s.colorIndex);
+        }
     }
 
     public void StartRenderLoop()
@@ -834,7 +1246,11 @@ public sealed class RendererGL : IAsyncDisposable
         {
             IsRendering = true;
 
-            // InvocationIters = 20000;
+            // **** FOR POINT CLOUD DUMP *****
+
+            InvocationIters = 1;
+            BoundingStart = new Vector3( -4.6f, 0.0f, -4.0f);
+            BoundingEnd   = new Vector3( -3.0f, 0.9f,  3.0f);
 
             ThreadPool.QueueUserWorkItem((_) =>
             {
@@ -849,7 +1265,7 @@ public sealed class RendererGL : IAsyncDisposable
 
                     var elapsedMs = (DateTime.UtcNow - startTime).TotalMilliseconds;
 
-                    AdjustWorkloadSize(elapsedMs);
+                    // AdjustWorkloadSize(elapsedMs);
 
                     bool target = BitOperations.Log2(1 + TotalIterations / (ulong)(HistogramWidth * HistogramHeight)) >= LoadedParams.TargetIterationLevel;
                     bool isTargetIterationReachedByCurrentDispatch = !IsTargetIterationReached && target;
@@ -943,7 +1359,7 @@ public sealed class RendererGL : IAsyncDisposable
     /// <summary>
     /// Format: float[y, x, rgba]
     /// </summary>
-public async Task<float[,,]> ReadPixelData()
+    public async Task<float[,,]> ReadPixelData()
     {
         Console.WriteLine("[RendererGL] ReadPixelData invoked");
         if (!IsInitialized)
@@ -1587,7 +2003,8 @@ if (iter.tfId == {0})
 
         _settingsBuffer = _device.NewBuffer(settingsSize, MTLResourceOptions.ResourceStorageModeShared);
         _histogramBuffer = _device.NewBuffer(histogramSize, MTLResourceOptions.ResourceStorageModeShared);
-        _pointsBuffer = _device.NewBuffer(pointsSize, MTLResourceOptions.ResourceStorageModePrivate);
+        _pointsBuffer = _device.NewBuffer(pointsSize, MTLResourceOptions.ResourceStorageModeShared);
+        _globalsBuffer = _device.NewBuffer((nuint)Marshal.SizeOf<GlobalsStruct>(), 0);
     }
 
     private static InvalidOperationException NewNotInitializedException() => new("Renderer is not initialized.");
@@ -1614,6 +2031,8 @@ if (iter.tfId == {0})
                 _histogramBuffer.Dispose();
             if (_pointsBuffer.Contents != IntPtr.Zero)
                 _pointsBuffer.Dispose();
+            if (_globalsBuffer.Contents != IntPtr.Zero)
+                _globalsBuffer.Dispose();
             if (_iteratorsBuffer.Contents != IntPtr.Zero) 
                 _iteratorsBuffer.Dispose();
             if (_aliasBuffer.Contents != IntPtr.Zero) 
@@ -1646,7 +2065,7 @@ public struct GlobalsStruct
     public uint seed;
     public int width;
     public int height;
-    public int dispatch_cnt;
+    public long dispatch_cnt;
     public int reset_points_state;
     public int invocation_iters;
 }

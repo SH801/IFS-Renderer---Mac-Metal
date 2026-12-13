@@ -46,6 +46,26 @@ public class Iterator : IParamSource
         SetTransform(plugin);
     }
 
+    public Iterator Clone()
+    {
+        var clone = new Iterator(Transform)
+        {
+            Name = Name,
+            BaseWeight = BaseWeight,
+            ColorSpeed = ColorSpeed,
+            ColorIndex = ColorIndex,
+            StartWeight = StartWeight,
+            Opacity = Opacity,
+            Mix = Mix,
+            Add = Add,
+            ShadingMode = ShadingMode,
+            // Deep copy the dictionaries internally
+            RealParams = new Dictionary<string, double>(RealParams),
+            Vec3Params = new Dictionary<string, Vector3>(Vec3Params)
+        };
+        return clone;
+    }
+
     /// <summary>
     /// Sets the transform plugin for this iterator and updates the parameter dictionaries while keeping existing parameter values.
     /// </summary>

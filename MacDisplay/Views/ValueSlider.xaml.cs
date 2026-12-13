@@ -473,7 +473,7 @@ protected override void OnPointerReleased(PointerReleasedEventArgs e)
 
                 double delta = e.GetPosition(window).X - _dragp.X;
                 Value = ConstrainValue(_lastv + delta * Increment * IncrementMultiplier);
-                Console.WriteLine(Value);
+                // Console.WriteLine(Value);
 
                 ValueChangedAction?.Invoke(Value);
             }

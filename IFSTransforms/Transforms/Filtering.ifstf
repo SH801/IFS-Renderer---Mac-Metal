@@ -1,0 +1,124 @@
+@Name: Filtering
+@Version: 1.0
+@Description: Star orbital timelapse trail with solid core rim and physically accurate exponential CDF light attenuation.
+@Tags: shape
+
+@CaptureThickness: 0.1
+@ShowCaptureArea: 0
+@Time: 0.0
+@Scale: 1.0
+@CreationFadeUp: 0.1
+@BirthJitter: 0.0
+@TotalNumber: 10
+@Spread: 1.0
+@Radius: 1.0
+@EllipseFactor: 0.0
+@PinchPointAngle: 0.0
+@PinchPointAmount: 0.0
+@MinPathWidth: 0.1
+@MaxPathWidth: 1.0
+@MinRotate: 0 0 0
+@MaxRotate: 0 0 0
+@BlurWidth: 1.0 
+@BlurDensity: 0.4
+@BlurStrength: 1.0
+@StartAngle: 0.0
+@OrbitCount: 1.0
+@Rotate: 0 0 0
+@Translate: 0 0 0
+@RadiusStep1: 0.1
+@RadiusStep2: 0.2
+@RadiusStep3: 0.3
+@RadiusStep4: 0.4
+@RadiusStep5: 0.5
+@RadiusStep6: 0.6
+@RadiusStep7: 0.7
+@RadiusStep8: 0.8
+@RadiusStep9: 0.9
+
+#ifndef MAXINSTANCES
+#define MAXINSTANCES 10000
+#endif
+
+// Define PI constant
+#ifndef PI
+#define PI 3.14159265359
+#endif
+
+// Move point into capture disc local space via @Translate
+vec3 local_p = p - @Translate;
+
+// Optional orientation via @Rotate (degrees)
+vec3 rad = @Rotate * (PI / 180.0);
+float cx_rot = cos(rad.x), sx_rot = sin(rad.x);
+float cy_rot = cos(rad.y), sy_rot = sin(rad.y);
+float cz_rot = cos(rad.z), sz_rot = sin(rad.z);
+
+mat3 rotX = mat3(
+    1.0,    0.0,    0.0,
+    0.0, cx_rot, sx_rot,
+    0.0,-sx_rot, cx_rot
+);
+
+mat3 rotY = mat3(
+    cy_rot, 0.0,-sy_rot,
+       0.0, 1.0,    0.0,
+    sy_rot, 0.0, cy_rot
+);
+
+mat3 rotZ = mat3(
+    cz_rot, sz_rot, 0.0,
+   -sz_rot, cz_rot, 0.0,
+       0.0,    0.0, 1.0
+);
+
+mat3 rot = rotZ * rotY * rotX;
+local_p = transpose(rot) * local_p;
+
+// Elliptical axis scaling in local XY plane
+float ellipse_t = clamp(@EllipseFactor, 0.0, 0.95);
+float ellipse_scale_x = 1.0 + ellipse_t;
+float ellipse_scale_y = 1.0 - ellipse_t;
+
+// Normalize into unit-circle space for radial membership and edge projection
+vec2 norm_xy = vec2(local_p.x / ellipse_scale_x, local_p.y / ellipse_scale_y);
+float r_norm_sq = norm_xy.x * norm_xy.x + norm_xy.y * norm_xy.y;
+
+bool inside_radial = (@Radius > 0.0) && (r_norm_sq <= (@Radius * @Radius));
+bool inside_thickness = (@CaptureThickness >= 0.0) && (abs(local_p.z) <= (0.5 * @CaptureThickness));
+bool inside_capture = inside_radial && inside_thickness;
+
+if (@ShowCaptureArea != 0)
+{
+    if (inside_capture)
+    {
+        vec2 edge_norm = vec2(@Radius, 0.0);
+        if (r_norm_sq > 1e-10)
+        {
+            float r_norm = sqrt(r_norm_sq);
+            edge_norm = (norm_xy / r_norm) * @Radius;
+        }
+
+        vec3 edge_local = vec3(
+            edge_norm.x * ellipse_scale_x,
+            edge_norm.y * ellipse_scale_y,
+            local_p.z
+        );
+        return @Translate + (rot * edge_local);
+    }
+
+    return p;
+}
+
+bool is_visible = inside_capture;
+
+vec3 visible_displacement = vec3(0.0, 0.0, 0.0);
+
+if (!is_visible)
+{
+    visible_displacement = vec3(100000.0, 100000.0, 100000.0);
+}
+
+return p + visible_displacement;
+
+

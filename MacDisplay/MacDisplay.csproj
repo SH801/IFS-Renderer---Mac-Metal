@@ -153,6 +153,21 @@
     <Copy SourceFiles="Library/ResolutionPresets.json" DestinationFolder="$(TargetBundleDir)" SkipUnchangedFiles="true" />
   </Target>
 
+  <Target Name="CopyIncludes" AfterTargets="Build">
+      <PropertyGroup>
+          <IncludesSourceDir>$(MSBuildProjectDirectory)/Library/Includes</IncludesSourceDir>
+          <IncludesDestDir>$(TargetDir)IFSRenderer.app/Contents/MonoBundle/Includes</IncludesDestDir>
+      </PropertyGroup>
+
+      <Message Importance="high" Text="Copying Includes to app bundle: $(IncludesDestDir)" />
+
+      <ItemGroup>
+          <IncludesFiles Include="$(IncludesSourceDir)/**/*" />
+      </ItemGroup>
+
+      <Copy SourceFiles="@(IncludesFiles)" DestinationFiles="@(IncludesFiles->'$(IncludesDestDir)/%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
+
   <Target Name="CopyIFSTransforms" AfterTargets="Build">
       <!-- Define dynamic paths using MSBuild properties -->
       <PropertyGroup>

@@ -32,7 +32,7 @@ public partial class PaletteSlider : UserControl
         get => GetValue(PaletteProperty);
         set 
         {
-            Console.WriteLine("Palette.set");
+            Console.WriteLine("[PaletteSlider] Palette.set");
 
             SetValue(PaletteProperty, value);
         }

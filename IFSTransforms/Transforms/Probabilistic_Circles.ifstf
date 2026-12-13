@@ -1,0 +1,416 @@
+@Name: Probabilistic Circular Orbits
+@Version: 4.1
+@Description: Finds the closest elliptical orbit rim to point p and computes exponential blur with @BlurWidth as the 50% median distance.
+@Tags: shape
+@Use: orbit_lut.h
+
+@PostProcess: 1
+@MaxNumber: 10000
+@FilterOnly: 0.0
+@PassThroughTest: 0.0
+@Intensity: 1.0
+@Time: 0.0
+@StartAngle: 0.0
+@OrbitCount: 1.0
+@CreationFadeUp: 0.0
+@BirthDistribution: 0.0
+@MinRadius: 0.5
+@MaxRadius: 1.0
+@RimWidth: 0.05
+@RimDistribution: 0.0
+@BlurWidth: 0.25
+@BlurIntensity: 1.0
+@BlurDistribution: 0.0
+@CaptureThickness: 0.1
+@EllipseFactor: 0.0
+@Rotate: 0 0 0
+@Translate: 0 0 0
+
+#ifndef PI
+#define PI 3.14159265359
+#endif
+
+#ifndef LN2
+#define LN2 0.69314718056
+#endif
+
+if (@PassThroughTest == 1) return p;
+
+// Setup key variables
+bool in_rim = true;
+bool is_visible = true;
+bool in_filter = false;
+int closest_orbit_index = -1;
+float closest_orbit_radius = 0.0f;
+float rim_prob = 1.0;
+float blur_prob = 0.0;
+
+// Transform point p into disc local space
+vec3 rad = @Rotate * (PI / 180.0);
+float cx = cos(rad.x), sx = sin(rad.x);
+float cy = cos(rad.y), sy = sin(rad.y);
+float cz = cos(rad.z), sz = sin(rad.z);
+
+mat3 rotX = mat3(
+    1.0, 0.0, 0.0,
+    0.0,  cx,  sx,
+    0.0, -sx,  cx
+);
+
+mat3 rotY = mat3(
+     cy, 0.0, -sy,
+    0.0, 1.0, 0.0,
+     sy, 0.0,  cy
+);
+
+mat3 rotZ = mat3(
+     cz,  sz, 0.0,
+    -sz,  cz, 0.0,
+    0.0, 0.0, 1.0
+);
+
+mat3 rot = rotZ * rotY * rotX;
+vec3 local_p = transpose(rot) * (p - @Translate);
+
+// Elliptical axis scaling in local XY plane
+float ellipse_t = clamp(@EllipseFactor, 0.0, 0.95);
+float ellipse_scale_x = 1.0 + ellipse_t;
+float ellipse_scale_y = 1.0 - ellipse_t;
+
+// Normalize into unit-circle space for radial membership and edge projection
+vec2 norm_xy = vec2(local_p.x / ellipse_scale_x, local_p.y / ellipse_scale_y);
+float r_norm_sq = norm_xy.x * norm_xy.x + norm_xy.y * norm_xy.y;
+float r_norm = sqrt(r_norm_sq);
+
+// Convert normalized radial difference back toward local XY scale
+float axis_scale = min(ellipse_scale_x, ellipse_scale_y);
+float normal_dist = abs(local_p.z);
+
+// Normal projection of local_p onto the disk plane (local z = 0)
+vec3 local_disk_p = vec3(local_p.x, local_p.y, 0.0);
+
+// Convert back to world coordinates
+vec3 disk_hit_world = rot * local_disk_p + @Translate;
+
+// If point not within @CaptureThickness, make invisible
+if ((@CaptureThickness > 0.0) && (normal_dist <= @CaptureThickness)) in_filter = true;
+
+float orbitwidth = (@MaxRadius - @MinRadius) / float(ORBIT_TOTAL_NUMBER);
+float min_dist_from_centre = 1e20;
+
+#if defined(ORBIT_INTERVAL_COUNT) && (ORBIT_INTERVAL_COUNT > 0)
+    float r_min = min(@MinRadius, @MaxRadius);
+    float r_max = max(@MinRadius, @MaxRadius);
+
+    if ((r_norm <= r_max) && (r_norm >= r_min)) {
+        float span = max(1e-6f, r_max - r_min);
+        float u_pos = clamp((r_norm - r_min) / span, 0.0f, 0.9999999f);
+        int center_bin = int(floor(u_pos * float(ORBIT_INTERVAL_COUNT)));
+        int start_bin = max(0, center_bin - 1);
+        int end_bin = min(ORBIT_INTERVAL_COUNT - 1, center_bin + 1);
+
+        for (int b = start_bin; b <= end_bin; b++) {
+            int slice_start = ORBIT_INTERVAL_OFFSETS[b];
+            int slice_end = ORBIT_INTERVAL_OFFSETS[b + 1];
+
+            for (int k = slice_start; k < slice_end; k++) {
+                float candidate_u = ORBIT_INTERVAL_RADII[k];
+                float orbit_radius = mix(r_min, r_max, candidate_u);
+                float radial_diff = abs(r_norm - orbit_radius) * axis_scale;
+
+                if (radial_diff < min_dist_from_centre) {
+                    min_dist_from_centre = radial_diff;
+                    closest_orbit_index = ORBIT_INTERVAL_INDICES[k];
+                    closest_orbit_radius = orbit_radius;
+                }
+            }
+        }
+    }
+#endif
+
+// If no nearest orbit found, in_filter = false
+if (closest_orbit_index == -1) in_filter = false;
+
+// If orbit found > @MaxNumber, make invisible
+if (closest_orbit_index > @MaxNumber) is_visible = false;
+
+// -------------------------------------------------------------------------
+// RANDOMIZED INT-N-BASED RIMWIDTH
+// -------------------------------------------------------------------------
+ 
+float rimwidth_jitter = fract(sin(73.1562 + float(closest_orbit_index) * 53.719) * 61532.2347) - 0.5; // Range: [-0.5, 0.5]
+float rimwidth_jittered = @RimWidth + (rimwidth_jitter * @RimDistribution);
+float rimwidth_absolute = rimwidth_jittered * orbitwidth;
+float rimwidth_absolute_half = 0.5 * max(0.0, rimwidth_absolute);
+float orbitwidth_nonrim = orbitwidth - rimwidth_absolute;
+float orbitwidth_nonrim_half = 0.5 * orbitwidth_nonrim;
+float min_dist_from_rim = max(0.0f, min_dist_from_centre - rimwidth_absolute_half);
+
+// -------------------------------------------------------------------------
+// RANDOMIZED INT-N-BASED BLUR
+// -------------------------------------------------------------------------
+
+float blurwidth_jitter = fract(sin(39.3468 + float(closest_orbit_index) * 11.135) * 24634.6345) - 0.5; // Range: [-0.5, 0.5]
+float blurwidth_jittered = @BlurWidth + (blurwidth_jitter * @BlurDistribution);
+float blurwidth_absolute = blurwidth_jittered * orbitwidth;
+
+if (min_dist_from_rim > 0)
+{
+    in_rim = false;
+
+    if (blurwidth_absolute > 0)
+    {
+        blur_prob = clamp(((orbitwidth_nonrim_half - min_dist_from_rim) / orbitwidth_nonrim_half), 0.0, 1.0);
+    }
+}
+
+// -------------------------------------------------------------------------
+// RANDOMIZED INT-N-BASED ROTATION SPEED
+// -------------------------------------------------------------------------
+
+float rotationspeed_jitter = fract(sin(float(closest_orbit_index) * 237.141) * 43758.5453123); // Range: [0, 1]
+
+// -------------------------------------------------------------------------
+// RANDOMIZED INT-N-BASED SPAWN TIME
+// -------------------------------------------------------------------------
+// 1. Start with an even base progression [0, 1] for this clone's slice
+float base_progress = float(closest_orbit_index + 1) / float(ORBIT_TOTAL_NUMBER);
+
+// 2. Generate a unique pseudo-random offset using closest_orbit_index
+// (fract helps keep it bounded between 0 and 1)
+float seed = 12.9898 + float(closest_orbit_index) * 78.233;
+float jitter = fract(sin(seed) * 43758.5453) - 0.5; // Range: [-0.5, 0.5]
+
+// 3. Blend the jitter into the progress while keeping it strictly clamped within [0, 1]
+// The jitter scale determines how scrambled/randomized the spawn timing is relative to their index order
+float jitter_strength = @BirthDistribution; // Adjust between 0.0 (fully ordered) and 1.0 (fully scattered)
+float randomized_progress = clamp(base_progress + jitter * jitter_strength, 0.0, 1.0);
+float spawn_time = randomized_progress;
+
+// Calculate how long this specific instance has been alive relative to the global @Time proxy
+float instance_age = @Time - spawn_time;
+
+if (@Time == 0) instance_age = 0;
+if (closest_orbit_index < 0) instance_age = 0;
+
+// If star not yet spawned, make invisible
+if (instance_age <= 0.0) is_visible = false;
+
+if ((@CreationFadeUp != 0.0) && (instance_age < @CreationFadeUp)) 
+{
+    float t = instance_age / @CreationFadeUp;
+    
+    // Map t to your exact exponential progression:
+    // t = 0.1 -> 1e-6, t = 0.7 -> 1.0
+    float log_val = 10.0 * t - 7.0;
+    float creationfadeup_progress = pow(10.0, log_val);
+    
+    // Clamp so it stays safely bounded up to 1.0
+    creationfadeup_progress = clamp(creationfadeup_progress, 0.0, 1.0);
+
+    rim_prob *= creationfadeup_progress;
+    blur_prob *= creationfadeup_progress;
+}
+
+// -------------------------------------------------------------------------
+// RANDOMIZED INT-N-BASED START ANGLE
+// -------------------------------------------------------------------------
+
+float startangle_jitter = fract(sin(73.1562 + float(closest_orbit_index) * 53.719) * 61532.2347); // Range: [0, 1]
+float startangle_jittered = (@StartAngle * rotationspeed_jitter) + (startangle_jitter * 360);
+
+startangle_jittered *= -1;
+
+// birth_state depends on current rate of rotation as birth_state = 1 when star has moved 360 degrees * @OrbitCount 
+
+float degrees_per_unit_time = @StartAngle * rotationspeed_jitter / @Time;
+float degrees_moved = degrees_per_unit_time * instance_age;
+float birth_state = min(1.0, degrees_moved / (360 * @OrbitCount));
+
+// Angle of normalized input point in degrees [0, 360)
+float point_angle_rad = atan2(norm_xy.y, norm_xy.x);
+float point_angle_deg = point_angle_rad * (180.0 / PI);
+if (point_angle_deg < 0.0) {
+    point_angle_deg += 360.0;
+}
+
+float startangle_mod = fmod(startangle_jittered, 360.0);
+if (startangle_mod < 0.0) {
+    startangle_mod += 360.0;
+}
+
+if (point_angle_deg < startangle_mod)
+{
+    point_angle_deg += 360;
+}
+
+point_angle_deg -= startangle_mod;
+
+float taillength_degrees = 360 * @OrbitCount * birth_state;
+
+if ((taillength_degrees == 0) || (point_angle_deg > taillength_degrees))
+{
+    rim_prob = 0;
+    blur_prob = 0;
+}
+else
+{
+    float tailfade = clamp(point_angle_deg / taillength_degrees, 0.0, 1.0);
+    rim_prob *= (1 - tailfade);
+    blur_prob *= (1 - tailfade);
+}
+
+// -------------------------------------------------------------------------
+// CHECK WITHIN HEAD MAIN AREA 
+// -------------------------------------------------------------------------
+
+float head_angle_rad = startangle_mod * (PI / 180.0);
+
+// Head position on the elliptical orbit in local XY space
+float2 head_pos_local = float2(
+    cos(head_angle_rad) * closest_orbit_radius * ellipse_scale_x,
+    sin(head_angle_rad) * closest_orbit_radius * ellipse_scale_y
+);
+
+float dist_to_head = length(local_p.xy - head_pos_local);
+bool head_point = false;
+
+if (dist_to_head <= rimwidth_absolute_half)
+{
+    rim_prob = 1;
+    head_point = true;
+    in_rim = true;
+}
+else if (blurwidth_absolute > 0)
+{
+    if ((dist_to_head <= (orbitwidth_nonrim_half + rimwidth_absolute_half)) && (point_angle_deg > 180))
+    {
+        float dist_to_head_rim = dist_to_head - rimwidth_absolute_half; 
+        blur_prob = (orbitwidth_nonrim_half - dist_to_head_rim) / orbitwidth_nonrim_half;
+        blur_prob = 0;
+        rim_prob = 1;
+        head_point = true;
+        in_rim = false;
+    }
+}
+
+if (!in_rim && ((blurwidth_absolute == 0) || (blur_prob == 0))) is_visible = false;
+
+// -------------------------------------------------------------------------
+// HANDLE in_filter AND @FilterOnly
+// -------------------------------------------------------------------------
+
+if (!in_filter)
+{
+    if (@FilterOnly == 1)
+    {
+        // If not in_filter and @FilterOnly == 1, make invisible
+        is_visible = false;
+    } 
+    else
+    {
+        // If not in_filter and @FilterOnly <> 1, return unchanged
+        return p;
+    }
+}
+
+// -------------------------------------------------------------------------
+// GENERIC THINNING BASED ON rim_prod NOT blur_prob AS BLUR IS HANDLED BELOW 
+// -------------------------------------------------------------------------
+
+if (random(next) > (rim_prob * @Intensity)) is_visible = false;
+
+// -------------------------------------------------------------------------
+// HANDLE is_visible IF FALSE
+// -------------------------------------------------------------------------
+
+// if (!is_visible) return disk_hit_world + vec3(100000.0);
+if (!is_visible) return p + vec3(100000.0);
+
+// -------------------------------------------------------------------------
+// RETURN RIM POINTS - IF NOT FILTERONLY, REPOSITIONED WHERE NORMAL HITS DISC 
+// -------------------------------------------------------------------------
+
+if (in_rim)
+{
+    return p;
+/*
+    if (@FilterOnly == 1)
+    {
+        return p;
+    }
+    else
+    {
+        return disk_hit_world;
+    }
+*/
+} 
+
+// -------------------------------------------------------------------------
+// BLUR 
+// -------------------------------------------------------------------------
+
+if (random(next) > @BlurIntensity) return disk_hit_world + vec3(100000.0);
+
+float2 p = local_p.xy;
+
+// Scale the target orbit (at radius closest_orbit_radius) by the ellipse aspect/scale factors
+float r_orbit = max(1e-5, closest_orbit_radius);
+float a = max(1e-5, r_orbit * ellipse_scale_x);
+float b = max(1e-5, r_orbit * ellipse_scale_y);
+
+// Initial angle estimate from p
+float theta = atan2(p.y / b, p.x / a);
+
+// Find theta on this specific orbit whose normal passes through p
+for (int i = 0; i < 6; i++) {
+    float ct = cos(theta);
+    float st = sin(theta);
+
+    // Point on the target orbit: e(theta)
+    float2 e = float2(a * ct, b * st);
+    // Tangent vector: e'(theta)
+    float2 de = float2(-a * st, b * ct);
+    // Second derivative: e''(theta)
+    float2 d2e = float2(-a * ct, -b * st);
+
+    // Normal from e(theta) is perpendicular to de; closest point on curve minimizes |e(theta) - p|^2
+    float2 diff = e - p;
+    float df = dot(diff, de);
+    float d2f = dot(de, de) + dot(diff, d2e);
+
+    if (abs(d2f) > 1e-6) {
+        theta -= clamp(df / d2f, -0.5, 0.5);
+    }
+}
+
+float2 blur_center = float2(a * cos(theta), b * sin(theta));
+
+float u_dir = random(next);
+float u_exp = random(next);
+
+// Random direction around blur_center in local XY
+float blur_angle = u_dir * 2.0 * PI;
+float2 blur_dir = float2(cos(blur_angle), sin(blur_angle));
+
+// Exponential distribution (-ln(1 - u)) concentrated near blur_center, scaled by blurwidth_absolute
+float safe_u = clamp(u_exp, 0.0, 0.999999);
+float exp_sample = -log(1.0 - safe_u);
+float blur_radius = blurwidth_absolute * exp_sample;
+
+float2 blurred_xy = blur_center + blur_dir * blur_radius;
+
+// Keep local z at 0.0 so planar orbits never stack into a 3D wedge
+float3 displaced_local = float3(blurred_xy.x, blurred_xy.y, 0.0);
+
+// Origin fade using displaced_local.xy and @MinRadius
+float dist_from_origin = length(displaced_local.xy);
+if (dist_from_origin < @MinRadius) {
+    float t = clamp(dist_from_origin / max(1e-5, @MinRadius), 0.0, 1.0);
+    float keep_prob_origin = exp(-4.0 * (1.0 - t));
+    if (random(next) > keep_prob_origin) {
+        return float3(100000.0);
+    }
+}
+
+return rot * displaced_local + @Translate;

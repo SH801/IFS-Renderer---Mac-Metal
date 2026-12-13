@@ -1,18 +1,16 @@
 @Name: Lorenz
 @Version: 1.0
-@Description: The Lorenz Attractor, default paramaters set to produce the iconic butterfly shape
+@Description: Use with Add=1 and high syntropy
+@Reference: https://en.wikipedia.org/wiki/Lorenz_system
+@Tags: attractor
 
-@Sigma: 10
-@Rho: 28
-@Beta: 2.66666666666667
-@Scale: 1
+@A: 28.0
+@B: 10.0
+@C: 2.66667
 
-p = p * @Scale;
+@DT: 0.001
 
-float nx = p.x + 0.001 * @Sigma*(p.y-p.x);
-float ny = p.y + 0.001 * (p.x * (@Rho - p.z) - p.y);
-float nz = p.z + 0.001 * (p.x*p.y - @Beta*p.z);
-
-p = p / @Scale;
-
-return vec3(nx, ny, nz);
+return @DT * vec3(
+	p.x + @A*(p.y - p.x),
+	p.y + p.x*(@B - p.z) - p.y,
+	p.z + p.x*p.y - @C*p.z);

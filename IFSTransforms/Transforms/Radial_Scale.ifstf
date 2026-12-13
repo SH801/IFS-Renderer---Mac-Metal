@@ -1,0 +1,22 @@
+@Name: Radial Scale
+@Version: 1.0
+@Description: Contracts and twists points inward to drive the continuous gradient
+@Tags: transform, utility
+
+@Scale: 0.85
+@Angle: -45.0
+
+#ifndef PI
+#define PI 3.14159265359
+#endif
+
+float rad = @Angle * (PI / 180.0);
+float c = cos(rad), s = sin(rad);
+
+mat3 rot_scale = mat3(
+     c * @Scale, s * @Scale, 0.0,
+    -s * @Scale, c * @Scale, 0.0,
+     0.0,        0.0,        @Scale
+);
+
+return rot_scale * p;

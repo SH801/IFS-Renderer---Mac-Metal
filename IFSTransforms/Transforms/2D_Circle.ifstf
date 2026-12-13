@@ -1,0 +1,34 @@
+@Name: 2D Circle
+@Version: 1.0
+@Description: Flat (2D) circle generator with static rotation
+@Tags: shape
+
+@Radius: 1.0
+@Rotate: 0 0 0
+@Translate: 0 0 0
+
+#ifndef PI
+#define PI 3.14159265359
+#endif
+
+// 1. Generate uniform disc distribution
+float r = @Radius * sqrt(random(next));
+float theta = random(next) * 2.0 * PI;
+vec3 local_pos = vec3(r * cos(theta), r * sin(theta), 0.0);
+
+// 2. Convert degrees to radians from the static @Rotate vector
+float radX = @Rotate.x * (PI / 180.0);
+float radY = @Rotate.y * (PI / 180.0);
+float radZ = @Rotate.z * (PI / 180.0);
+
+float cx_rot = cos(radX), sx_rot = sin(radX);
+float cy_rot = cos(radY), sy_rot = sin(radY);
+float cz_rot = cos(radZ), sz_rot = sin(radZ);
+
+mat3 rotX = mat3(1.0, 0.0, 0.0, 0.0, cx_rot, sx_rot, 0.0, -sx_rot, cx_rot);
+mat3 rotY = mat3(cy_rot, 0.0, -sy_rot, 0.0, 1.0, 0.0, sy_rot, 0.0, cy_rot);
+mat3 rotZ = mat3(cz_rot, sz_rot, 0.0, -sz_rot, cz_rot, 0.0, 0.0, 0.0, 1.0);
+
+mat3 rot = rotZ * rotY * rotX;
+
+return @Translate + (rot * local_pos);
