@@ -216,6 +216,11 @@ public sealed class RendererGL : IAsyncDisposable
     private MTLBuffer _paletteBuffer;
     private MTLBuffer _realParametersBuffer;
     private MTLBuffer _vec3ParametersBuffer;
+    private MTLBuffer _3dpointsBuffer;
+    // private uint _voxelCapacity = 268_435_456; // power-of-two recommended; tune to expected occupied cells
+    private uint _voxelCapacity = 446_870_912u; // power-of-two recommended; tune to expected occupied cells
+    private float _voxelResolution = 0.001f;
+    private string _finalPlyPath;
 
     // --- Metal Textures ---
     private MTLTexture _renderTexture;
@@ -246,12 +251,14 @@ public sealed class RendererGL : IAsyncDisposable
     private bool _collectingSnapshot = false;
     private bool _finishedSnapshot = false;
     // private const long TargetSnapshotCount = 10_000_000_000;
-    private const long TargetSnapshotCount = 300_000_000;
+    // private const long TargetSnapshotCount = 300_000_000;
+    private const long TargetSnapshotCount = 14_900_000_000;
     private StreamingPlyContext? _snapshotPly;
     private long _totalSnapshotPointsCollected = 0L;
     private DateTime _lastSnapshotLogUtc = DateTime.MinValue;
     public Vector3? BoundingStart { get; set; }
     public Vector3? BoundingEnd { get; set; }
+    private int _overflowExportCounter = 0;
 
     public RendererGL(object? ctx = null)
     {
@@ -330,6 +337,9 @@ public sealed class RendererGL : IAsyncDisposable
         InvocationIters = 500;
         InvalidateParamsBuffer();
         SetHistogramScaleToDisplay();
+
+        _finalPlyPath = "/Volumes/STANDINGWOMAN-0004/IFS/PointClouds/ifs_3d_voxels.ply";
+        ResetOverflowFiles(null, _finalPlyPath);
     }
 
     public void InvalidateParamsBuffer()
@@ -920,6 +930,7 @@ public sealed class RendererGL : IAsyncDisposable
         computeEncoder.SetBuffer(_pointsBuffer,             0, 6);
         computeEncoder.SetBuffer(_realParametersBuffer,     0, 7);
         computeEncoder.SetBuffer(_vec3ParametersBuffer,     0, 8);
+        computeEncoder.SetBuffer(_3dpointsBuffer,           0, 9);
 
         var threadsPerThreadgroup = new MTLSize { width = (ulong)WorkgroupSize, height = 1, depth = 1 };
         var threadgroupsPerGrid = new MTLSize 
@@ -940,7 +951,13 @@ public sealed class RendererGL : IAsyncDisposable
         TotalIterations += Convert.ToUInt64(InvocationIters * InvocationCount);
         _dispatchCnt++;
 
-        // return;
+        if (_dispatchCnt % 50 == 0)
+        {
+            PruneAndRehashIfNearCapacity(loadThreshold: 0.80f, mainPlyPath: _finalPlyPath);
+            // PruneBufferByIntensity(pointIntensityCutoff: 1, loadThreshold: 0.95f);
+        }
+
+        return;
         
         if (_finishedSnapshot) return;
 
@@ -998,6 +1015,1125 @@ public sealed class RendererGL : IAsyncDisposable
         }
 
         // Console.WriteLine("[RendererGL] DispatchCompute: End");
+    }
+
+    private static IReadOnlyList<string> FindOverflowShardPaths(
+        string? overflowPlyPath,
+        string? mainPlyPath)
+    {
+        string basePath = ResolveOverflowPlyPath(overflowPlyPath, mainPlyPath);
+        string dir = Path.GetDirectoryName(basePath) ?? ".";
+        string stem = Path.GetFileNameWithoutExtension(basePath);
+        string ext = Path.GetExtension(basePath);
+        if (string.IsNullOrEmpty(ext))
+            ext = ".ply";
+
+        if (!Directory.Exists(dir))
+            return Array.Empty<string>();
+
+        // Matches stem_0001.ply, stem_0002.ply, etc. (excludes unnumbered base if desired)
+        var matches = new List<string>();
+        foreach (string path in Directory.EnumerateFiles(dir, $"{stem}_*{ext}"))
+        {
+            string name = Path.GetFileNameWithoutExtension(path);
+            string suffix = name.Substring(stem.Length + 1);
+            if (suffix.Length > 0 && suffix.All(char.IsDigit))
+                matches.Add(path);
+        }
+
+        matches.Sort(StringComparer.Ordinal);
+        return matches;
+    }
+
+    private sealed class BinaryOverflowShardReader : IDisposable
+    {
+        private const int RecordBytes = 28; // int x, int y, int z, uint hits, uint rBits, uint gBits, uint bBits
+        private readonly FileStream _stream;
+        private readonly byte[] _buf = new byte[RecordBytes];
+        public int FileIndex { get; }
+        public long RemainingRecords { get; private set; }
+
+        public BinaryOverflowShardReader(string path, int fileIndex)
+        {
+            FileIndex = fileIndex;
+            _stream = new FileStream(
+                path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 262144);
+            RemainingRecords = ReadPlyHeaderAndVertexCount(_stream);
+        }
+
+        public bool TryReadNext(out (int x, int y, int z) key, out uint hits, out uint rBits, out uint gBits, out uint bBits)
+        {
+            if (RemainingRecords <= 0)
+            {
+                key = default;
+                hits = rBits = gBits = bBits = 0;
+                return false;
+            }
+
+            int read = 0;
+            while (read < RecordBytes)
+            {
+                int n = _stream.Read(_buf, read, RecordBytes - read);
+                if (n == 0)
+                {
+                    RemainingRecords = 0;
+                    key = default;
+                    hits = rBits = gBits = bBits = 0;
+                    return false;
+                }
+                read += n;
+            }
+
+            RemainingRecords--;
+            int x = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(_buf.AsSpan(0, 4));
+            int y = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(_buf.AsSpan(4, 4));
+            int z = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(_buf.AsSpan(8, 4));
+            hits = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(_buf.AsSpan(12, 4));
+            rBits = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(_buf.AsSpan(16, 4));
+            gBits = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(_buf.AsSpan(20, 4));
+            bBits = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(_buf.AsSpan(24, 4));
+            key = (x, y, z);
+            return true;
+        }
+
+        private static long ReadPlyHeaderAndVertexCount(Stream s)
+        {
+            long vertexCount = 0;
+            var lineBytes = new List<byte>(128);
+
+            while (true)
+            {
+                lineBytes.Clear();
+                int b;
+                while ((b = s.ReadByte()) != -1 && b != '\n')
+                {
+                    if (b != '\r')
+                        lineBytes.Add((byte)b);
+                }
+                if (b == -1)
+                    break;
+
+                string line = Encoding.ASCII.GetString(lineBytes.ToArray()).Trim();
+                if (line.StartsWith("element vertex ", StringComparison.Ordinal))
+                {
+                    string countPart = line.Substring("element vertex ".Length).Trim();
+                    long.TryParse(countPart, System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture, out vertexCount);
+                }
+                else if (line == "end_header")
+                {
+                    break;
+                }
+            }
+
+            return vertexCount;
+        }
+
+        public void Dispose() => _stream.Dispose();
+    }
+
+    public unsafe void ExportCombinedMainAndOverflowPly(
+        string outputPlyPath,
+        string? overflowPlyPath = null)
+    {
+        Console.WriteLine("ExportCombinedMainAndOverflowPly: Step 1");
+
+        if (_3dpointsBuffer == null || _3dpointsBuffer.Contents == IntPtr.Zero)
+            throw new InvalidOperationException("_3dpointsBuffer is not initialized.");
+
+        uint* words = (uint*)_3dpointsBuffer.Contents;
+        uint capacity = words[0];
+        float res = BitConverter.UInt32BitsToSingle(words[1]);
+        const int headerWords = 4;
+        const int cellWords = 8;
+
+        Console.WriteLine("ExportCombinedMainAndOverflowPly: Step 2");
+
+        long totalBufferLong = (long)_3dpointsBuffer.Length;
+        long maxCellsByLength = (totalBufferLong / sizeof(uint) - headerWords) / cellWords;
+        long safeCapacity = Math.Min((long)capacity, Math.Max(0L, maxCellsByLength));
+
+        // 1. Collect main buffer points keyed by integer voxel coordinates
+        var combined = new Dictionary<(int x, int y, int z), AggregatedPoint>();
+
+        for (long i = 0; i < safeCapacity; i++)
+        {
+            long cellBase = headerWords + i * cellWords;
+            uint state = words[cellBase + 3];
+            uint hitCount = words[cellBase + 4];
+
+            if (state != 2u || hitCount == 0u)
+                continue;
+
+            int cellX = unchecked((int)words[cellBase + 0]);
+            int cellY = unchecked((int)words[cellBase + 1]);
+            int cellZ = unchecked((int)words[cellBase + 2]);
+
+            ComputeRgbBytes(
+                hitCount,
+                words[cellBase + 5],
+                words[cellBase + 6],
+                words[cellBase + 7],
+                out byte r,
+                out byte g,
+                out byte b);
+
+            var key = (cellX, cellY, cellZ);
+            combined[key] = new AggregatedPoint
+            {
+                X = (cellX + 0.5f) * res,
+                Y = (cellY + 0.5f) * res,
+                Z = (cellZ + 0.5f) * res,
+                SumR = r * (double)hitCount,
+                SumG = g * (double)hitCount,
+                SumB = b * (double)hitCount,
+                TotalIntensity = hitCount,
+            };
+        }
+
+        Console.WriteLine("ExportCombinedMainAndOverflowPly: Step 3 (k-way merge overflow shards)");
+
+        // 2. Discover all numbered overflow shards and stream-merge them
+        IReadOnlyList<string> shardPaths = FindOverflowShardPaths(overflowPlyPath, outputPlyPath);
+        long mergedOverflowRows = 0;
+        long uniqueOverflowKeys = 0;
+
+        if (shardPaths.Count > 0)
+        {
+            var readers = new List<BinaryOverflowShardReader>(shardPaths.Count);
+            var heap = new PriorityQueue<(int fileIndex, uint hits, uint rBits, uint gBits, uint bBits), (int x, int y, int z)>();
+
+            try
+            {
+                for (int i = 0; i < shardPaths.Count; i++)
+                {
+                    var reader = new BinaryOverflowShardReader(shardPaths[i], i);
+                    readers.Add(reader);
+                    if (reader.TryReadNext(out var key, out uint hits, out uint rBits, out uint gBits, out uint bBits))
+                        heap.Enqueue((i, hits, rBits, gBits, bBits), key);
+                }
+
+                const long logInterval = 10_000_000;
+
+                while (heap.TryPeek(out _, out var targetKey))
+                {
+                    double sumR = 0, sumG = 0, sumB = 0;
+                    ulong totalHits = 0;
+
+                    while (heap.TryPeek(out _, out var peekKey) && peekKey == targetKey)
+                    {
+                        var (fileIdx, hits, rBits, gBits, bBits) = heap.Dequeue();
+                        if (hits > 0)
+                        {
+                            ComputeRgbBytes(hits, rBits, gBits, bBits, out byte r, out byte g, out byte b);
+                            sumR += r * (double)hits;
+                            sumG += g * (double)hits;
+                            sumB += b * (double)hits;
+                            totalHits += hits;
+                        }
+                        mergedOverflowRows++;
+
+                        if (readers[fileIdx].TryReadNext(out var nextKey, out uint nHits, out uint nR, out uint nG, out uint nB))
+                            heap.Enqueue((fileIdx, nHits, nR, nG, nB), nextKey);
+                    }
+
+                    uniqueOverflowKeys++;
+
+                    if (combined.TryGetValue(targetKey, out AggregatedPoint existing))
+                    {
+                        existing.SumR += sumR;
+                        existing.SumG += sumG;
+                        existing.SumB += sumB;
+                        existing.TotalIntensity += totalHits;
+                        combined[targetKey] = existing;
+                    }
+                    else
+                    {
+                        combined[targetKey] = new AggregatedPoint
+                        {
+                            X = (targetKey.x + 0.5f) * res,
+                            Y = (targetKey.y + 0.5f) * res,
+                            Z = (targetKey.z + 0.5f) * res,
+                            SumR = sumR,
+                            SumG = sumG,
+                            SumB = sumB,
+                            TotalIntensity = totalHits,
+                        };
+                    }
+
+                    if (uniqueOverflowKeys % logInterval == 0)
+                    {
+                        Console.WriteLine(
+                            $"[RendererGL] Voxel3D: Merged {uniqueOverflowKeys:N0} unique overflow keys " +
+                            $"({mergedOverflowRows:N0} rows), combined count={combined.Count:N0}");
+                    }
+                }
+            }
+            finally
+            {
+                foreach (var r in readers)
+                    r.Dispose();
+            }
+        }
+
+        Console.WriteLine("ExportCombinedMainAndOverflowPly: Step 4");
+
+        string? dir = Path.GetDirectoryName(outputPlyPath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        using var fs = new FileStream(outputPlyPath, FileMode.Create, FileAccess.Write, FileShare.None, 4 * 1024 * 1024);
+        WriteBinaryPlyHeader(fs, (ulong)combined.Count);
+        using var writer = new BinaryWriter(fs, Encoding.ASCII, leaveOpen: false);
+
+        foreach (AggregatedPoint pt in combined.Values)
+        {
+            double inv = pt.TotalIntensity > 0 ? 1.0 / pt.TotalIntensity : 0.0;
+            byte r = (byte)Math.Clamp(Math.Round(pt.SumR * inv), 0.0, 255.0);
+            byte g = (byte)Math.Clamp(Math.Round(pt.SumG * inv), 0.0, 255.0);
+            byte b = (byte)Math.Clamp(Math.Round(pt.SumB * inv), 0.0, 255.0);
+            uint outIntensity = (uint)Math.Min(pt.TotalIntensity, uint.MaxValue);
+
+            writer.Write(pt.X);
+            writer.Write(pt.Y);
+            writer.Write(pt.Z);
+            writer.Write(r);
+            writer.Write(g);
+            writer.Write(b);
+            writer.Write(outIntensity);
+        }
+        writer.Flush();
+
+        Console.WriteLine("ExportCombinedMainAndOverflowPly: Deleting overflow files");
+        ResetOverflowFiles(overflowPlyPath, outputPlyPath);
+
+        Console.WriteLine(
+            $"[RendererGL] Voxel3D: Wrote combined PLY '{outputPlyPath}' with {combined.Count} points " +
+            $"across {shardPaths.Count} shard(s) ({mergedOverflowRows} rows -> {uniqueOverflowKeys} unique keys).");
+    }
+
+    public unsafe void ExportMainBufferDirectPly(string outputPlyPath)
+    {
+        if (_3dpointsBuffer == null || _3dpointsBuffer.Contents == IntPtr.Zero)
+            throw new InvalidOperationException("_3dpointsBuffer is not initialized.");
+
+        uint* words = (uint*)_3dpointsBuffer.Contents;
+        uint capacity = words[0];
+        float res = BitConverter.UInt32BitsToSingle(words[1]);
+        const int headerWords = 4;
+        const int cellWords = 8;
+
+        long totalBufferLong = (long)_3dpointsBuffer.Length;
+        long maxCellsByLength = (totalBufferLong / sizeof(uint) - headerWords) / cellWords;
+        long safeCapacity = Math.Min((long)capacity, Math.Max(0L, maxCellsByLength));
+
+        // Pass 1: Count active points so the binary PLY header has the exact vertex count
+        ulong activeCount = 0;
+        for (long i = 0; i < safeCapacity; i++)
+        {
+            long cellBase = headerWords + i * cellWords;
+            uint state = words[cellBase + 3];
+            uint hitCount = words[cellBase + 4];
+            if (state == 2u && hitCount > 0u)
+                activeCount++;
+        }
+
+        string? dir = Path.GetDirectoryName(outputPlyPath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        using var fs = new FileStream(
+            outputPlyPath,
+            FileMode.Create,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: 4 * 1024 * 1024);
+
+        WriteBinaryPlyHeader(fs, activeCount);
+        using var writer = new BinaryWriter(fs, Encoding.ASCII, leaveOpen: false);
+
+        // Pass 2: Stream active points directly to disk without allocating a Dictionary
+        const long logInterval = 25_000_000;
+        ulong written = 0;
+
+        for (long i = 0; i < safeCapacity; i++)
+        {
+            long cellBase = headerWords + i * cellWords;
+            uint state = words[cellBase + 3];
+            uint hitCount = words[cellBase + 4];
+
+            if (state != 2u || hitCount == 0u)
+                continue;
+
+            int cellX = unchecked((int)words[cellBase + 0]);
+            int cellY = unchecked((int)words[cellBase + 1]);
+            int cellZ = unchecked((int)words[cellBase + 2]);
+
+            float x = (cellX + 0.5f) * res;
+            float y = (cellY + 0.5f) * res;
+            float z = (cellZ + 0.5f) * res;
+
+            ComputeRgbBytes(
+                hitCount,
+                words[cellBase + 5],
+                words[cellBase + 6],
+                words[cellBase + 7],
+                out byte r,
+                out byte g,
+                out byte b);
+
+            writer.Write(x);
+            writer.Write(y);
+            writer.Write(z);
+            writer.Write(r);
+            writer.Write(g);
+            writer.Write(b);
+            writer.Write(hitCount);
+
+            written++;
+            if (written % logInterval == 0 || written == activeCount)
+            {
+                double pct = activeCount > 0 ? (written * 100.0) / activeCount : 100.0;
+                Console.WriteLine($"[RendererGL] Voxel3D: Writing PLY: {written:N0}/{activeCount:N0} ({pct:F1}%)");
+            }
+        }
+
+        writer.Flush();
+
+        Console.WriteLine(
+            $"[RendererGL] Voxel3D: Wrote direct PLY '{outputPlyPath}' with {written:N0} points.");
+    }
+
+    private struct AggregatedPoint
+    {
+        public float X, Y, Z;
+        public double SumR, SumG, SumB;
+        public ulong TotalIntensity;
+    }
+
+    private static void ComputeRgbBytes(
+        uint hitCount,
+        uint accumRBits,
+        uint accumGBits,
+        uint accumBBits,
+        out byte r,
+        out byte g,
+        out byte b)
+    {
+        float accumR = BitConverter.UInt32BitsToSingle(accumRBits);
+        float accumG = BitConverter.UInt32BitsToSingle(accumGBits);
+        float accumB = BitConverter.UInt32BitsToSingle(accumBBits);
+
+        float invCount = hitCount > 0u ? 1.0f / hitCount : 0.0f;
+        r = (byte)Math.Clamp(MathF.Round(Math.Clamp(accumR * invCount, 0.0f, 1.0f) * 255.0f), 0.0f, 255.0f);
+        g = (byte)Math.Clamp(MathF.Round(Math.Clamp(accumG * invCount, 0.0f, 1.0f) * 255.0f), 0.0f, 255.0f);
+        b = (byte)Math.Clamp(MathF.Round(Math.Clamp(accumB * invCount, 0.0f, 1.0f) * 255.0f), 0.0f, 255.0f);
+
+    }
+
+    private static void WriteBinaryPlyHeader(FileStream fs, ulong vertexCount)
+    {
+        var asciiNoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        string header =
+            "ply\n" +
+            "format binary_little_endian 1.0\n" +
+            $"element vertex {vertexCount}\n" +
+            "property float x\n" +
+            "property float y\n" +
+            "property float z\n" +
+            "property uchar red\n" +
+            "property uchar green\n" +
+            "property uchar blue\n" +
+            "property uint point_intensity\n" +
+            "end_header\n";
+
+        byte[] headerBytes = asciiNoBom.GetBytes(header);
+        fs.Write(headerBytes, 0, headerBytes.Length);
+    }
+
+    private static long FindBinaryHeaderEndOffset(byte[] buffer)
+    {
+        string text = Encoding.ASCII.GetString(buffer);
+        int idx = text.IndexOf("end_header", StringComparison.Ordinal);
+        if (idx < 0)
+            throw new InvalidDataException("Invalid PLY: missing end_header.");
+
+        int newlineIdx = text.IndexOf('\n', idx);
+        if (newlineIdx < 0)
+            throw new InvalidDataException("Invalid PLY: missing newline after end_header.");
+
+        return newlineIdx + 1;
+    }
+
+    private Dictionary<(float x, float y, float z), AggregatedPoint> AggregateOverflowPly(
+        string? overflowPlyPath = null,
+        string? mainPlyPath = null,
+        string? aggregatedPlyPath = null)
+    {
+        Console.WriteLine("AggregateOverlowPly: Step 1");
+
+        string overflowPath = ResolveOverflowPlyPath(overflowPlyPath, mainPlyPath);
+        string aggregatedPath = aggregatedPlyPath ?? GetOverflowAggregatedPlyPath(overflowPath);
+
+        var map = new Dictionary<(float x, float y, float z), AggregatedPoint>();
+        if (!File.Exists(overflowPath))
+            return map;
+
+        Console.WriteLine("AggregateOverlowPly: Step 2");
+
+        using var fs = new FileStream(overflowPath, FileMode.Open, FileAccess.Read, FileShare.Read, 4 * 1024 * 1024);
+        byte[] headBuf = new byte[4096];
+        int read = fs.Read(headBuf, 0, headBuf.Length);
+        string headerText = Encoding.ASCII.GetString(headBuf, 0, read);
+
+        if (!headerText.Contains("format binary_little_endian 1.0", StringComparison.Ordinal))
+            throw new NotSupportedException("Only binary_little_endian 1.0 overflow PLY is supported.");
+
+        long bodyOffset = FindBinaryHeaderEndOffset(Encoding.ASCII.GetBytes(headerText));
+        fs.Position = bodyOffset;
+
+        Console.WriteLine("AggregateOverlowPly: Step 3");
+
+        using var reader = new BinaryReader(fs, Encoding.ASCII, leaveOpen: false);
+        // float x (4) + float y (4) + float z (4) + uchar r (1) + uchar g (1) + uchar b (1) + uint intensity (4) = 19 bytes
+        const int recordBytes = 19;
+        long count = (fs.Length - fs.Position) / recordBytes;
+
+        const long logIntervalMs = 5000;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        long lastLogMs = 0;
+
+        for (long i = 0; i < count; i++)
+        {
+            float x = reader.ReadSingle();
+            float y = reader.ReadSingle();
+            float z = reader.ReadSingle();
+            byte r = reader.ReadByte();
+            byte g = reader.ReadByte();
+            byte b = reader.ReadByte();
+            uint intensity = reader.ReadUInt32();
+
+            var key = (x, y, z);
+            if (map.TryGetValue(key, out AggregatedPoint existing))
+            {
+                existing.SumR += r * intensity;
+                existing.SumG += g * intensity;
+                existing.SumB += b * intensity;
+                existing.TotalIntensity += intensity;
+                map[key] = existing;
+            }
+            else
+            {
+                map[key] = new AggregatedPoint
+                {
+                    X = x,
+                    Y = y,
+                    Z = z,
+                    SumR = r * intensity,
+                    SumG = g * intensity,
+                    SumB = b * intensity,
+                    TotalIntensity = intensity,
+                };
+            }
+
+            long processed = i + 1;
+            long elapsedMs = sw.ElapsedMilliseconds;
+            if (elapsedMs - lastLogMs >= logIntervalMs || processed == count)
+            {
+                lastLogMs = elapsedMs;
+                double pct = count > 0 ? (processed * 100.0) / count : 100.0;
+                double ratePerSec = elapsedMs > 0 ? (processed * 1000.0) / elapsedMs : 0.0;
+                Console.WriteLine($"[RendererGL] Voxel3D: Reading overflow records: {processed:N0}/{count:N0} ({pct:F1}%), rate={ratePerSec:N0}/s, unique={map.Count:N0}");
+            }
+        }
+
+        Console.WriteLine("AggregateOverlowPly: Step 4");
+
+        string? outDir = Path.GetDirectoryName(aggregatedPath);
+        if (!string.IsNullOrEmpty(outDir))
+            Directory.CreateDirectory(outDir);
+
+        using var outFs = new FileStream(aggregatedPath, FileMode.Create, FileAccess.Write, FileShare.None, 4 * 1024 * 1024);
+        WriteBinaryPlyHeader(outFs, (ulong)map.Count);
+        using var writer = new BinaryWriter(outFs, Encoding.ASCII, leaveOpen: false);
+
+        Console.WriteLine("AggregateOverlowPly: Step 5");
+
+        foreach (AggregatedPoint pt in map.Values)
+        {
+            double inv = pt.TotalIntensity > 0 ? 1.0 / pt.TotalIntensity : 0.0;
+            byte r = (byte)Math.Clamp(Math.Round(pt.SumR * inv), 0.0, 255.0);
+            byte g = (byte)Math.Clamp(Math.Round(pt.SumG * inv), 0.0, 255.0);
+            byte b = (byte)Math.Clamp(Math.Round(pt.SumB * inv), 0.0, 255.0);
+            uint outIntensity = (uint)Math.Min(pt.TotalIntensity, uint.MaxValue);
+
+            writer.Write(pt.X);
+            writer.Write(pt.Y);
+            writer.Write(pt.Z);
+            writer.Write(r);
+            writer.Write(g);
+            writer.Write(b);
+            writer.Write(outIntensity);
+        }
+        writer.Flush();
+
+        Console.WriteLine($"[RendererGL] Voxel3D: Aggregated {count} overflow records into {map.Count} points at '{aggregatedPath}'.");
+        return map;
+    }
+
+
+    private struct VoxelEntry
+    {
+        public int X, Y, Z;
+        public uint HitCount;
+        public uint AccumRBits, AccumGBits, AccumBBits;
+    }
+
+    // Must match hash_voxel_coord(int3) in Metal!
+    private static uint HashVoxelCoord(int x, int y, int z)
+    {
+        unchecked
+        {
+            uint h = (uint)x * 73856093u ^ (uint)y * 19349663u ^ (uint)z * 83492791u;
+            h ^= h >> 16;
+            h *= 0x85ebca6bu;
+            h ^= h >> 13;
+            h *= 0xc2b2ae35u;
+            h ^= h >> 16;
+            return h;
+        }
+    }
+
+    private static string ResolveOverflowPlyPath(string? overflowPlyPath = null, string? mainPlyPath = null)
+    {
+        if (!string.IsNullOrWhiteSpace(overflowPlyPath))
+            return overflowPlyPath;
+
+        string baseDir = !string.IsNullOrWhiteSpace(mainPlyPath)
+            ? (Path.GetDirectoryName(mainPlyPath) ?? AppContext.BaseDirectory)
+            : AppContext.BaseDirectory;
+
+        return Path.Combine(baseDir, "points_overflow.ply");
+    }
+
+    public void ResetOverflowFiles(string? overflowPlyPath = null, string? mainPlyPath = null)
+    {
+        string overflowPath = ResolveOverflowPlyPath(overflowPlyPath, mainPlyPath);
+        string aggregatedPath = GetOverflowAggregatedPlyPath(overflowPath);
+
+        if (File.Exists(overflowPath))
+        {
+            File.Delete(overflowPath);
+            Console.WriteLine($"[RendererGL] Voxel3D: Deleted stale overflow file '{overflowPath}'.");
+        }
+
+        if (File.Exists(aggregatedPath))
+        {
+            File.Delete(aggregatedPath);
+            Console.WriteLine($"[RendererGL] Voxel3D: Deleted stale aggregated overflow file '{aggregatedPath}'.");
+        }
+    }
+
+    private static string GetOverflowAggregatedPlyPath(string overflowPath)
+    {
+        string dir = Path.GetDirectoryName(overflowPath) ?? AppContext.BaseDirectory;
+        return Path.Combine(dir, "points_overflow_aggregated.ply");
+    }
+
+    private static void AppendEntriesToOverflowPly(string overflowPath, List<VoxelEntry> lowEntries, float res)
+    {
+        if (lowEntries.Count == 0)
+            return;
+
+        string? dir = Path.GetDirectoryName(overflowPath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        var asciiNoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        bool exists = File.Exists(overflowPath);
+
+        using var fs = new FileStream(
+            overflowPath,
+            exists ? FileMode.Append : FileMode.Create,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: 4 * 1024 * 1024);
+
+        if (!exists)
+        {
+            // Placeholder count 0; updated when aggregating points_overflow.ply
+            WriteBinaryPlyHeader(fs, 0);
+        }
+
+        using var writer = new BinaryWriter(fs, asciiNoBom, leaveOpen: false);
+        for (int i = 0; i < lowEntries.Count; i++)
+        {
+            VoxelEntry e = lowEntries[i];
+            float x = (e.X + 0.5f) * res;
+            float y = (e.Y + 0.5f) * res;
+            float z = (e.Z + 0.5f) * res;
+
+            ComputeRgbBytes(e.HitCount, e.AccumRBits, e.AccumGBits, e.AccumBBits, out byte r, out byte g, out byte b);
+
+            writer.Write(x);
+            writer.Write(y);
+            writer.Write(z);
+            writer.Write(r);
+            writer.Write(g);
+            writer.Write(b);
+            writer.Write(e.HitCount);
+        }
+        writer.Flush();
+    }
+
+    public unsafe void PruneBufferByIntensity(
+        uint pointIntensityCutoff,
+        float loadThreshold = 0.80f)
+    {
+        if (_3dpointsBuffer == null || _3dpointsBuffer.Contents == IntPtr.Zero)
+            return;
+
+        uint* words = (uint*)_3dpointsBuffer.Contents;
+        uint capacity = words[0];
+        if (capacity == 0)
+            return;
+
+        const int headerWords = 4;
+        const int cellWords = 8;
+
+        long totalBufferLong = (long)_3dpointsBuffer.Length;
+        long maxCellsByLength = (totalBufferLong / sizeof(uint) - headerWords) / cellWords;
+        long safeCapacity = Math.Min((long)capacity, Math.Max(0L, maxCellsByLength));
+
+        // 1. Count occupied slots
+        long occupied = 0;
+        for (long i = 0; i < safeCapacity; i++)
+        {
+            long baseIdx = headerWords + i * cellWords;
+            if (words[baseIdx + 3] == 2u) // VOXEL_OCCUPIED
+                occupied++;
+        }
+
+        if (occupied < (long)(safeCapacity * loadThreshold) || occupied == 0)
+            return;
+
+        Console.WriteLine("[RendererGL] PruneBufferByIntensity: Start");
+
+        // 2. Keep only occupied entries above pointIntensityCutoff
+        int initialCap = (int)Math.Min(occupied, int.MaxValue);
+        var survivors = new List<VoxelEntry>(initialCap);
+        long removedByCutoff = 0;
+
+        for (long i = 0; i < safeCapacity; i++)
+        {
+            long baseIdx = headerWords + i * cellWords;
+            uint state = words[baseIdx + 3];
+            uint hitCount = words[baseIdx + 4];
+
+            if (state == 2u && hitCount > 0u)
+            {
+                if (hitCount <= pointIntensityCutoff)
+                {
+                    removedByCutoff++;
+                    continue;
+                }
+
+                survivors.Add(new VoxelEntry
+                {
+                    X = unchecked((int)words[baseIdx + 0]),
+                    Y = unchecked((int)words[baseIdx + 1]),
+                    Z = unchecked((int)words[baseIdx + 2]),
+                    HitCount = hitCount,
+                    AccumRBits = words[baseIdx + 5],
+                    AccumGBits = words[baseIdx + 6],
+                    AccumBBits = words[baseIdx + 7],
+                });
+            }
+        }
+
+        // 3. Zero out all cell slots (preserving header words 0..3)
+        long cellBytes = safeCapacity * cellWords * sizeof(uint);
+        if (cellBytes > 0)
+            NativeMemory.Clear(words + headerWords, (nuint)cellBytes);
+
+        if (survivors.Count == 0)
+        {
+            Console.WriteLine(
+                $"[RendererGL] Voxel3D: Pruned buffer at cutoff={pointIntensityCutoff}; " +
+                $"removed={removedByCutoff:N0}, remaining=0.");
+            return;
+        }
+
+        // Sort highest intensity first so frequent lookups hit high-intensity entries earlier
+        survivors.Sort((a, b) => b.HitCount.CompareTo(a.HitCount));
+
+        // 4. Re-insert survivors using the exact same open-addressing probe as Metal
+        long rehashed = 0;
+        for (int s = 0; s < survivors.Count; s++)
+        {
+            VoxelEntry entry = survivors[s];
+            uint slot = HashVoxelCoord(entry.X, entry.Y, entry.Z) % (uint)safeCapacity;
+
+            for (long probe = 0; probe < safeCapacity; probe++)
+            {
+                long idx = (slot + probe) % safeCapacity;
+                long baseIdx = headerWords + idx * cellWords;
+
+                if (words[baseIdx + 3] == 0u) // VOXEL_EMPTY
+                {
+                    words[baseIdx + 0] = unchecked((uint)entry.X);
+                    words[baseIdx + 1] = unchecked((uint)entry.Y);
+                    words[baseIdx + 2] = unchecked((uint)entry.Z);
+                    words[baseIdx + 3] = 2u; // VOXEL_OCCUPIED
+                    words[baseIdx + 4] = entry.HitCount;
+                    words[baseIdx + 5] = entry.AccumRBits;
+                    words[baseIdx + 6] = entry.AccumGBits;
+                    words[baseIdx + 7] = entry.AccumBBits;
+                    rehashed++;
+                    break;
+                }
+            }
+        }
+
+        Console.WriteLine(
+            $"[RendererGL] Voxel3D: Pruned buffer at cutoff={pointIntensityCutoff}; " +
+            $"removed={removedByCutoff:N0}, rehashed={rehashed:N0}.");
+    }
+
+    private static string BuildNumberedOverflowPath(string baseOverflowPath, int sequence)
+    {
+        string dir = Path.GetDirectoryName(baseOverflowPath) ?? string.Empty;
+        string stem = Path.GetFileNameWithoutExtension(baseOverflowPath);
+        string ext = Path.GetExtension(baseOverflowPath);
+        if (string.IsNullOrEmpty(ext))
+            ext = ".ply";
+
+        string fileName = $"{stem}_{sequence:D4}{ext}";
+        return string.IsNullOrEmpty(dir) ? fileName : Path.Combine(dir, fileName);
+    }
+
+    private static void WriteOverflowPlyShard(
+        string shardPath,
+        IReadOnlyList<VoxelEntry> entries,
+        float voxelResolution)
+    {
+        string? dir = Path.GetDirectoryName(shardPath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        using var stream = new FileStream(
+            shardPath,
+            FileMode.Create,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: 262144);
+
+        // Header stays ASCII in standard PLY
+        string header =
+            "ply\n" +
+            "format binary_little_endian 1.0\n" +
+            $"comment voxel_resolution {voxelResolution.ToString("G9", System.Globalization.CultureInfo.InvariantCulture)}\n" +
+            $"element vertex {entries.Count}\n" +
+            "property int x\n" +
+            "property int y\n" +
+            "property int z\n" +
+            "property uint hits\n" +
+            "property uint accum_r_bits\n" +
+            "property uint accum_g_bits\n" +
+            "property uint accum_b_bits\n" +
+            "end_header\n";
+
+        byte[] headerBytes = System.Text.Encoding.ASCII.GetBytes(header);
+        stream.Write(headerBytes, 0, headerBytes.Length);
+
+        // 7 * 4 = 28 bytes per VoxelEntry
+        const int stride = 28;
+        const int batchRows = 4096;
+        byte[] buffer = new byte[stride * batchRows];
+
+        int i = 0;
+        while (i < entries.Count)
+        {
+            int count = Math.Min(batchRows, entries.Count - i);
+            for (int r = 0; r < count; r++)
+            {
+                VoxelEntry e = entries[i + r];
+                int o = r * stride;
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(o + 0, 4), e.X);
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(o + 4, 4), e.Y);
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(o + 8, 4), e.Z);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(o + 12, 4), e.HitCount);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(o + 16, 4), e.AccumRBits);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(o + 20, 4), e.AccumGBits);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(o + 24, 4), e.AccumBBits);
+            }
+            stream.Write(buffer, 0, count * stride);
+            i += count;
+        }
+    }
+
+    public unsafe void PruneAndRehashIfNearCapacity(
+        float loadThreshold = 0.80f,
+        string? overflowPlyPath = null,
+        string? mainPlyPath = null)
+    {
+        if (_3dpointsBuffer == null || _3dpointsBuffer.Contents == IntPtr.Zero)
+            return;
+
+        uint* words = (uint*)_3dpointsBuffer.Contents;
+        uint capacity = words[0];
+        float res = BitConverter.UInt32BitsToSingle(words[1]);
+        if (capacity == 0)
+            return;
+
+        const int headerWords = 4;
+        const int cellWords = 8;
+
+        long totalBufferLong = (long)_3dpointsBuffer.Length;
+        long maxCellsByLength = (totalBufferLong / sizeof(uint) - headerWords) / cellWords;
+        long safeCapacity = Math.Min((long)capacity, Math.Max(0L, maxCellsByLength));
+
+        // 1. Count occupied slots
+        long occupied = 0;
+        for (long i = 0; i < safeCapacity; i++)
+        {
+            long baseIdx = headerWords + i * cellWords;
+            if (words[baseIdx + 3] == 2u) // VOXEL_OCCUPIED
+                occupied++;
+        }
+
+        if (occupied < (long)(safeCapacity * loadThreshold) || occupied == 0)
+            return;
+
+        Console.WriteLine("PruneAndRehashIfNearCapacity: Step 1");
+
+        // 2. Collect all occupied entries and find the 50% quantile of point_intensity (HitCount)
+        var allEntries = new List<VoxelEntry>((int)Math.Min(occupied, int.MaxValue));
+        var intensities = new uint[occupied];
+        int idxCounter = 0;
+
+        for (long i = 0; i < safeCapacity; i++)
+        {
+            long baseIdx = headerWords + i * cellWords;
+            uint state = words[baseIdx + 3];
+            uint hitCount = words[baseIdx + 4];
+
+            if (state == 2u && hitCount > 0u)
+            {
+                var entry = new VoxelEntry
+                {
+                    X = unchecked((int)words[baseIdx + 0]),
+                    Y = unchecked((int)words[baseIdx + 1]),
+                    Z = unchecked((int)words[baseIdx + 2]),
+                    HitCount = hitCount,
+                    AccumRBits = words[baseIdx + 5],
+                    AccumGBits = words[baseIdx + 6],
+                    AccumBBits = words[baseIdx + 7],
+                };
+                allEntries.Add(entry);
+                intensities[idxCounter++] = hitCount;
+            }
+        }
+
+        Console.WriteLine("PruneAndRehashIfNearCapacity: Step 2");
+
+        Array.Sort(intensities);
+        uint medianIntensity = intensities[intensities.Length / 2];
+
+        var lowToOverflow = new List<VoxelEntry>(allEntries.Count / 2);
+        var highSurvivors = new List<VoxelEntry>(allEntries.Count / 2);
+
+        for (int i = 0; i < allEntries.Count; i++)
+        {
+            VoxelEntry e = allEntries[i];
+            if (e.HitCount <= medianIntensity)
+                lowToOverflow.Add(e);
+            else
+                highSurvivors.Add(e);
+        }
+
+        Console.WriteLine("PruneAndRehashIfNearCapacity: Step 3");
+
+        // Sort overflow entries by (X, Y, Z) so k-way merge readers can stream them
+        lowToOverflow.Sort((a, b) =>
+        {
+            int c = a.X.CompareTo(b.X);
+            if (c != 0) return c;
+            c = a.Y.CompareTo(b.Y);
+            if (c != 0) return c;
+            return a.Z.CompareTo(b.Z);
+        });
+
+        // Sort highest intensity first so frequent lookups hit high-intensity entries earlier
+        highSurvivors.Sort((a, b) => b.HitCount.CompareTo(a.HitCount));
+
+        Console.WriteLine("PruneAndRehashIfNearCapacity: Step 4");
+
+        string baseOverflow = ResolveOverflowPlyPath(overflowPlyPath, mainPlyPath);
+        int exportSeq = Interlocked.Increment(ref _overflowExportCounter);
+        string shardOverflowPath = BuildNumberedOverflowPath(baseOverflow, exportSeq);
+
+        if (lowToOverflow.Count > 0)
+            WriteOverflowPlyShard(shardOverflowPath, lowToOverflow, res);
+
+        Console.WriteLine("PruneAndRehashIfNearCapacity: Step 5");
+
+        // 3. Zero out all cell slots (preserving header words 0..3)
+        long cellBytes = safeCapacity * cellWords * sizeof(uint);
+        if (cellBytes > 0)
+            NativeMemory.Clear(words + headerWords, (nuint)cellBytes);
+
+        // 4. Re-insert high-intensity survivors using the exact same open-addressing probe as Metal
+        for (int s = 0; s < highSurvivors.Count; s++)
+        {
+            VoxelEntry entry = highSurvivors[s];
+            uint slot = HashVoxelCoord(entry.X, entry.Y, entry.Z) % (uint)safeCapacity;
+
+            for (long probe = 0; probe < safeCapacity; probe++)
+            {
+                long idx = (slot + probe) % safeCapacity;
+                long baseIdx = headerWords + idx * cellWords;
+
+                if (words[baseIdx + 3] == 0u) // VOXEL_EMPTY
+                {
+                    words[baseIdx + 0] = unchecked((uint)entry.X);
+                    words[baseIdx + 1] = unchecked((uint)entry.Y);
+                    words[baseIdx + 2] = unchecked((uint)entry.Z);
+                    words[baseIdx + 3] = 2u; // VOXEL_OCCUPIED
+                    words[baseIdx + 4] = entry.HitCount;
+                    words[baseIdx + 5] = entry.AccumRBits;
+                    words[baseIdx + 6] = entry.AccumGBits;
+                    words[baseIdx + 7] = entry.AccumBBits;
+                    break;
+                }
+            }
+        }
+
+        Console.WriteLine(
+            $"[RendererGL] Voxel3D: medianIntensity={medianIntensity}; " +
+            $"overflowed {lowToOverflow.Count} to '{shardOverflowPath}' (#{exportSeq}); " +
+            $"rehashed {highSurvivors.Count} high-intensity survivors.");
+    }
+
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct PlyBinaryVertex
+    {
+        public float X;
+        public float Y;
+        public float Z;
+        public byte Red;
+        public byte Green;
+        public byte Blue;
+        public uint PointIntensity;
+    }
+
+    public unsafe void ExportNonEmptyVoxelsToPly(string filePath)
+    {
+        if (_3dpointsBuffer == null || _3dpointsBuffer.Contents == IntPtr.Zero)
+            throw new InvalidOperationException("_3dpointsBuffer is not initialized.");
+
+        uint* words = (uint*)_3dpointsBuffer.Contents;
+        uint capacity = words[0];
+        float res = BitConverter.UInt32BitsToSingle(words[1]);
+        const int headerWords = 4;
+        const int cellWords = 8;
+
+        long totalBufferLong = (long)_3dpointsBuffer.Length;
+        long maxCellsByLength = (totalBufferLong / sizeof(uint) - headerWords) / cellWords;
+        long safeCapacity = Math.Min((long)capacity, Math.Max(0L, maxCellsByLength));
+
+        // First pass: count occupied cells and gather stats
+        ulong occupiedCount = 0;
+        ulong totalHits = 0;
+        uint maxHits = 0u;
+        for (long i = 0; i < safeCapacity; i++)
+        {
+            long cellBase = headerWords + i * cellWords;
+            uint state = words[cellBase + 3];
+            uint hitCount = words[cellBase + 4];
+
+            if (state == 2u && hitCount > 0u)
+            {
+                occupiedCount++;
+                totalHits += hitCount;
+                if (hitCount > maxHits)
+                    maxHits = hitCount;
+            }
+        }
+
+        Console.WriteLine($"[RendererGL] Voxel3D: Occupied cells: {occupiedCount} / {safeCapacity} (res={res:G9}, totalHits={totalHits}, maxHits={maxHits})");
+
+        string? dir = Path.GetDirectoryName(filePath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        var asciiNoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+        using var fs = new FileStream(
+            filePath,
+            FileMode.Create,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: 4 * 1024 * 1024); // 4 MB write buffer
+
+        // Write ASCII PLY header ending with '\n'
+        string header =
+            "ply\n" +
+            "format binary_little_endian 1.0\n" +
+            $"element vertex {occupiedCount}\n" +
+            "property float x\n" +
+            "property float y\n" +
+            "property float z\n" +
+            "property uchar red\n" +
+            "property uchar green\n" +
+            "property uchar blue\n" +
+            "property uint point_intensity\n" +
+            "end_header\n";
+
+        byte[] headerBytes = asciiNoBom.GetBytes(header);
+        fs.Write(headerBytes, 0, headerBytes.Length);
+
+        using var writer = new BinaryWriter(fs, asciiNoBom, leaveOpen: false);
+
+        for (long i = 0; i < safeCapacity; i++)
+        {
+            long cellBase = headerWords + i * cellWords;
+            uint state = words[cellBase + 3];
+            uint hitCount = words[cellBase + 4];
+
+            if (state != 2u || hitCount == 0u)
+                continue;
+
+            int cellX = unchecked((int)words[cellBase + 0]);
+            int cellY = unchecked((int)words[cellBase + 1]);
+            int cellZ = unchecked((int)words[cellBase + 2]);
+
+            float x = (cellX + 0.5f) * res;
+            float y = (cellY + 0.5f) * res;
+            float z = (cellZ + 0.5f) * res;
+
+            float accumR = BitConverter.UInt32BitsToSingle(words[cellBase + 5]);
+            float accumG = BitConverter.UInt32BitsToSingle(words[cellBase + 6]);
+            float accumB = BitConverter.UInt32BitsToSingle(words[cellBase + 7]);
+
+            float invCount = 1.0f / hitCount;
+            byte r = (byte)Math.Clamp(MathF.Round(Math.Clamp(accumR * invCount, 0.0f, 1.0f) * 255.0f), 0.0f, 255.0f);
+            byte g = (byte)Math.Clamp(MathF.Round(Math.Clamp(accumG * invCount, 0.0f, 1.0f) * 255.0f), 0.0f, 255.0f);
+            byte b = (byte)Math.Clamp(MathF.Round(Math.Clamp(accumB * invCount, 0.0f, 1.0f) * 255.0f), 0.0f, 255.0f);
+
+            writer.Write(x);
+            writer.Write(y);
+            writer.Write(z);
+            writer.Write(r);
+            writer.Write(g);
+            writer.Write(b);
+            writer.Write(hitCount);
+        }
+
+        writer.Flush();
+
+        Console.WriteLine("[RendererGL] Voxel3D: Finished writing binary PLY file");
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1248,9 +2384,11 @@ public sealed class RendererGL : IAsyncDisposable
 
             // **** FOR POINT CLOUD DUMP *****
 
-            InvocationIters = 1;
-            BoundingStart = new Vector3( -4.6f, 0.0f, -4.0f);
-            BoundingEnd   = new Vector3( -3.0f, 0.9f,  3.0f);
+            // InvocationIters = 1;
+            // BoundingStart = new Vector3( -4.6f, 0.0f, -4.0f);
+            // BoundingEnd   = new Vector3( -3.0f, 0.9f,  3.0f);
+            // BoundingStart = new Vector3( -1.0f, 0.0f, -1.0f);
+            // BoundingEnd   = new Vector3( -0.0f, 1.0f,  0.0f);
 
             ThreadPool.QueueUserWorkItem((_) =>
             {
@@ -1265,7 +2403,7 @@ public sealed class RendererGL : IAsyncDisposable
 
                     var elapsedMs = (DateTime.UtcNow - startTime).TotalMilliseconds;
 
-                    // AdjustWorkloadSize(elapsedMs);
+                    AdjustWorkloadSize(elapsedMs);
 
                     bool target = BitOperations.Log2(1 + TotalIterations / (ulong)(HistogramWidth * HistogramHeight)) >= LoadedParams.TargetIterationLevel;
                     bool isTargetIterationReachedByCurrentDispatch = !IsTargetIterationReached && target;
@@ -1287,6 +2425,10 @@ public sealed class RendererGL : IAsyncDisposable
                     if (isTargetIterationReachedByCurrentDispatch)
                     {
                         Console.WriteLine("[RendererGL] RenderLoop: Target iteration level reached!");
+
+                        ExportCombinedMainAndOverflowPly(_finalPlyPath);
+                        // ExportMainBufferDirectPly(_finalPlyPath);
+
                         TargetIterationReached?.Invoke(this, EventArgs.Empty);
                     }
                 }
@@ -1999,12 +3141,68 @@ if (iter.tfId == {0})
         Console.WriteLine("[RendererGL] InitBuffers called");
         nuint settingsSize = (nuint)Marshal.SizeOf<SettingsStruct>();
         nuint histogramSize = (nuint)(HistogramWidth * HistogramHeight * 4 * sizeof(float));
-        nuint pointsSize = (nuint)(InvocationCount * Marshal.SizeOf<PointStruct>()); 
+        nuint pointsSize = (nuint)(InvocationCount * Marshal.SizeOf<PointStruct>());
+
+        const ulong voxelHeaderWords = 4UL;
+        const ulong voxelCellWords = 8UL;
+        nuint voxelGridSize = (nuint)((voxelHeaderWords + (ulong)_voxelCapacity * voxelCellWords) * sizeof(uint));
 
         _settingsBuffer = _device.NewBuffer(settingsSize, MTLResourceOptions.ResourceStorageModeShared);
         _histogramBuffer = _device.NewBuffer(histogramSize, MTLResourceOptions.ResourceStorageModeShared);
         _pointsBuffer = _device.NewBuffer(pointsSize, MTLResourceOptions.ResourceStorageModeShared);
         _globalsBuffer = _device.NewBuffer((nuint)Marshal.SizeOf<GlobalsStruct>(), 0);
+
+        Console.WriteLine("Creating: _3dpointsBuffer");
+        _3dpointsBuffer = _device.NewBuffer(voxelGridSize, MTLResourceOptions.ResourceStorageModeShared);
+        if (_3dpointsBuffer.Contents == IntPtr.Zero)
+        {
+            Console.WriteLine("************ Metal failed to allocate _3dpointsBuffer");
+            return;
+        }        
+        Console.WriteLine("Created: _3dpointsBuffer");
+
+        Reset3dPointsBuffer();
+
+        Console.WriteLine("Reset3dPointsBuffer: Completed");
+    }
+
+    public unsafe void Reset3dPointsBuffer(float? resolution = null)
+    {
+        Console.WriteLine("Reset3dPointsBuffer: Step 1");
+
+        if (_3dpointsBuffer == null) return;
+
+        if (resolution.HasValue)
+            _voxelResolution = resolution.Value;
+
+        Console.WriteLine("Reset3dPointsBuffer: Step 2");
+
+        ulong totalBytes = _3dpointsBuffer.Length;
+        byte* ptr = (byte*)_3dpointsBuffer.Contents;
+
+        Console.WriteLine("Reset3dPointsBuffer: Step 3");
+
+        const ulong maxSpanBytes = int.MaxValue;
+        ulong offset = 0;
+        while (offset < totalBytes)
+        {
+            int chunkLen = (int)Math.Min(maxSpanBytes, totalBytes - offset);
+            new Span<byte>(ptr + offset, chunkLen).Clear();
+            offset += (ulong)chunkLen;
+        }
+
+        Console.WriteLine("Reset3dPointsBuffer: Step 4");
+
+        Console.WriteLine($"Reset3dPointsBuffer: totalBytes={totalBytes:N0} ({totalBytes / (1024.0 * 1024.0 * 1024.0):F2} GB), ptr=0x{(nuint)ptr:X}");
+
+        uint* words = (uint*)ptr;
+        words[0] = _voxelCapacity;
+        words[1] = BitConverter.SingleToUInt32Bits(_voxelResolution);
+        words[2] = 0u;
+        words[3] = 0u;
+
+        Console.WriteLine("Reset3dPointsBuffer: Step 5 - COMPLETE");
+
     }
 
     private static InvalidOperationException NewNotInitializedException() => new("Renderer is not initialized.");
@@ -2031,6 +3229,8 @@ if (iter.tfId == {0})
                 _histogramBuffer.Dispose();
             if (_pointsBuffer.Contents != IntPtr.Zero)
                 _pointsBuffer.Dispose();
+            if (_3dpointsBuffer.Contents != IntPtr.Zero)
+                _3dpointsBuffer.Dispose();
             if (_globalsBuffer.Contents != IntPtr.Zero)
                 _globalsBuffer.Dispose();
             if (_iteratorsBuffer.Contents != IntPtr.Zero) 

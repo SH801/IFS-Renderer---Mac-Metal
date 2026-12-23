@@ -196,6 +196,30 @@ struct points_buffer
     p_state_1 state[1];
 };
 
+// --- Sparse Quantized 3D Voxel Grid (Primary Buffer Only, Flat Word Layout) ---
+constant uint VOXEL_EMPTY    = 0u;
+constant uint VOXEL_CLAIMING = 1u;
+constant uint VOXEL_OCCUPIED = 2u;
+
+constant uint VOXEL_HEADER_WORDS = 4u;
+constant uint VOXEL_CELL_WORDS   = 8u;
+
+// Per-cell word offsets relative to base = VOXEL_HEADER_WORDS + idx * VOXEL_CELL_WORDS:
+//   +0: cell_x (int bits as uint)
+//   +1: cell_y (int bits as uint)
+//   +2: cell_z (int bits as uint)
+//   +3: state (0 = VOXEL_EMPTY, 1 = VOXEL_CLAIMING, 2 = VOXEL_OCCUPIED)
+//   +4: hit_count (uint)
+//   +5: accum_r (float bits as uint)
+//   +6: accum_g (float bits as uint)
+//   +7: accum_b (float bits as uint)
+
+struct voxel_words_buffer
+{
+    uint words[1];
+};
+
+
 constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(64u, 1u, 1u);
 
 static inline __attribute__((always_inline))
@@ -605,6 +629,112 @@ float3 apply_transform(thread const Iterator& iter,
     return p;
 }
 
+inline void atomic_add_float_bits(device atomic_uint* addr, float delta)
+{
+    uint old_bits = atomic_load_explicit(addr, memory_order_relaxed);
+    for (;;)
+    {
+        float sum = as_type<float>(old_bits) + delta;
+        uint new_bits = as_type<uint>(sum);
+        if (atomic_compare_exchange_weak_explicit(
+                addr, &old_bits, new_bits,
+                memory_order_relaxed, memory_order_relaxed))
+        {
+            break;
+        }
+    }
+}
+
+static inline __attribute__((always_inline))
+uint hash_voxel_coord(int3 c)
+{
+    uint h = (uint(c.x) * 73856093u) ^
+             (uint(c.y) * 19349663u) ^
+             (uint(c.z) * 83492791u);
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    h *= 0x846ca68bu;
+    h ^= h >> 16;
+    return h;
+}
+
+static inline __attribute__((always_inline))
+uint read_atomic_uint_relaxed(device atomic_uint* addr)
+{
+    uint probe_val = 0xFFFFFFFFu;
+    uint current = 0xFFFFFFFFu;
+    atomic_compare_exchange_weak_explicit(
+        addr, &current, probe_val,
+        memory_order_relaxed, memory_order_relaxed);
+    return current;
+}
+
+static inline __attribute__((always_inline))
+void accumulate_voxel_3d(
+    thread const float3& world_pos,
+    thread const float4& premul_color,
+    volatile device voxel_words_buffer& grid)
+{
+    uint cap = grid.words[0];
+    float res = as_type<float>(grid.words[1]);
+    if (res <= 0.0f || cap == 0u)
+    {
+        return;
+    }
+
+    int3 cell = int3(floor(world_pos / res));
+    uint slot = hash_voxel_coord(cell) % cap;
+
+    device atomic_uint* awords = (device atomic_uint*)grid.words;
+
+    for (uint probe = 0u; probe < cap; probe++)
+    {
+        uint idx = (slot + probe) % cap;
+        uint base = VOXEL_HEADER_WORDS + idx * VOXEL_CELL_WORDS;
+
+        device atomic_uint* state_ptr = &awords[base + 3u];
+        uint st = read_atomic_uint_relaxed(state_ptr);
+
+        if (st == VOXEL_EMPTY)
+        {
+            uint expected = VOXEL_EMPTY;
+            if (atomic_compare_exchange_weak_explicit(
+                    state_ptr, &expected, VOXEL_CLAIMING,
+                    memory_order_relaxed, memory_order_relaxed))
+            {
+                grid.words[base + 0u] = as_type<uint>(cell.x);
+                grid.words[base + 1u] = as_type<uint>(cell.y);
+                grid.words[base + 2u] = as_type<uint>(cell.z);
+                atomic_exchange_explicit(state_ptr, VOXEL_OCCUPIED, memory_order_relaxed);
+                st = VOXEL_OCCUPIED;
+            }
+            else
+            {
+                st = expected;
+            }
+        }
+
+        while (st == VOXEL_CLAIMING)
+        {
+            st = read_atomic_uint_relaxed(state_ptr);
+        }
+
+        int cx = as_type<int>(grid.words[base + 0u]);
+        int cy = as_type<int>(grid.words[base + 1u]);
+        int cz = as_type<int>(grid.words[base + 2u]);
+
+        if (st == VOXEL_OCCUPIED && cx == cell.x && cy == cell.y && cz == cell.z)
+        {
+            atomic_fetch_add_explicit(&awords[base + 4u], 1u, memory_order_relaxed);
+            atomic_add_float_bits(&awords[base + 5u], premul_color.x);
+            atomic_add_float_bits(&awords[base + 6u], premul_color.y);
+            atomic_add_float_bits(&awords[base + 7u], premul_color.z);
+            return;
+        }
+    }
+}
+
 kernel void main0(
     constant Globals& _451 [[buffer(0)]], 
     constant settings_ubo& settings [[buffer(1)]], 
@@ -615,6 +745,7 @@ kernel void main0(
     device points_buffer& _1173 [[buffer(6)]], 
     constant real_params_ubo& real_params_buf [[buffer(7)]],
     constant vec3_params_ubo& vec3_params_buf [[buffer(8)]],
+    volatile device voxel_words_buffer& voxel_grid [[buffer(9)]],
     uint3 gl_GlobalInvocationID [[thread_position_in_grid]], 
     uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
 {
@@ -809,6 +940,10 @@ kernel void main0(
         color.x = _1504.x;
         color.y = _1504.y;
         color.z = _1504.z;
+
+        // Accumulate into the quantized 3D grid once per hit in world space
+        accumulate_voxel_3d(p.pos.xyz, color, voxel_grid);
+
         if (settings.max_filter_radius > 0)
         {
             const int filter_radius = int(settings.max_filter_radius);
